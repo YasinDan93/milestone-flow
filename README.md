@@ -1,0 +1,169 @@
+# Milestone Flow
+
+[简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Changelog](CHANGELOG.md) · [Architecture Decisions](docs/adr/001-dual-db-budget-and-side-effect-fences.md) · [Security](SECURITY.md) · [License (Apache-2.0)](LICENSE)
+
+**Milestone Flow** is a local-first execution runtime for AI-native software delivery across **Claude Code**, **Codex CLI**, and **Antigravity (AGY)**.
+
+It provides the deterministic state machine and verification layer underneath your coding assistant:
+
+- **Local-only execution & authority boundary**: Runs strictly on your machine with zero telemetry and zero background network listeners in the CLI/MCP server. Blank workspaces are never auto-initialized or auto-approved; plan approval and final milestone acceptance remain Owner-only actions outside AI/MCP tools.
+- **Dual-DB budget gate & side-effect fences**: Paired reservations across project (`budget_reservations`) and control (`account_reservations`) SQLite ledgers, plus durable outbox and external-effect obligation fences (`0` model calls on recovery).
+- **Anti-TOCTOU SHA-256 + mode candidate binding**: Freezes reviewed file bytes and POSIX modes into a canonical `candidate_digest` and flags `candidate_reverification_required` on any post-review drift.
+- **Independent coexistence**: Uses its own command (`milestone-flow`), env var (`MILESTONE_FLOW_HOME`), data root (`~/.milestone-flow`), Codex markers (`# >>> milestone-flow <ns> >>>`), and AGY hook group (`milestone-flow`), coexisting cleanly alongside existing third-party hooks and plugins on the same host.
+
+---
+
+## Supported Hosts & Version Matrix
+
+Hooks use **bounded version range matching** (with tested versions listed separately below). If the declared host version falls outside the accepted range, hooks fail closed and stay silent (`exit 0`, empty `stderr`). **Note**: hooks trust the `--host-version` declared at install time and do not probe the live host binary version on every invocation.
+
+| Host | Matrix Revision | Accepted Range | Tested Versions |
+| --- | --- | --- | --- |
+| Claude Code | `mf-claude-code-matrix-2026-12-10-v2` | `>= 2.1.340` and `< 3.0.0` | `2.1.340` |
+| Codex CLI | `mf-codex-cli-matrix-2026-12-10-v2` | `>= 0.174.0-alpha.17` and `< 0.175.0` (`-alpha.N` suffix only) | `0.174.0-alpha.17` |
+| Antigravity / AGY | `mf-agy-matrix-2026-12-10-v2` | `>= 1.4.10` and `< 2.0.0`, or `>= 2.39.0` and `< 3.0.0` | `1.4.10`, `2.39.0` |
+
+Run `milestone-flow --version` to print the built-in version matrix.
+
+---
+
+## Installation & Safe Setup
+
+### 1. Obtain the Binary (or Run From Source)
+
+Download the matching single-file release binary and place it at `~/.milestone-flow/bin/milestone-flow` (Windows: `%USERPROFILE%\.milestone-flow\bin\milestone-flow.exe`, `chmod +x` on macOS/Linux), or run directly from source using **Bun ≥ 1.3.14** or **Node.js ≥ 22.18** (Node 24 LTS recommended):
+
+```sh
+milestone-flow --version
+```
+
+### 2. Dry-Run First, Then `--apply`
+
+`install`, `uninstall`, and `trim` **never write files by default** — they print a formatted JSON plan first. Review the plan, then re-run with `--apply`:
+
+```sh
+# MCP-only setup (recommended on Windows, or any host without hooks; writes only <MILESTONE_FLOW_HOME>/config/mcp.json and prints ready-to-paste clientConfigs)
+milestone-flow install --host mcp --workspace /abs/path/to/repo --principal owner:local
+milestone-flow install --host mcp --workspace /abs/path/to/repo --principal owner:local --apply
+
+# Claude Code (macOS/Linux; merges into $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
+milestone-flow install --host claude-code --workspace /abs/path/to/repo --principal owner:local --host-version 2.1.340
+milestone-flow install --host claude-code --workspace /abs/path/to/repo --principal owner:local --host-version 2.1.340 --apply
+
+# Codex CLI (macOS/Linux; line-preserving marker block in $CODEX_HOME/config.toml or ~/.codex/config.toml)
+milestone-flow install --host codex --workspace /abs/path/to/repo --principal owner:local --host-version 0.174.0-alpha.17 --apply
+
+# Antigravity / AGY (macOS/Linux; writes independent "milestone-flow" group in <workspace>/.agents/hooks.json)
+milestone-flow install --host agy --workspace /abs/path/to/repo --principal owner:local --host-version 1.4.10 --apply
+```
+
+What `--apply` does safely:
+- Acquires a shared `<MILESTONE_FLOW_HOME>/config/install.lock` across hook installs, MCP installs, and uninstalls, re-reading and merging `mcp.json` inside the lock (enforcing at most 64 workspaces and 65,536 bytes).
+- Creates `0600` timestamped backups (`<host-config>.milestone-flow-backup-<UTCSTAMP>`) before modifying any existing host config.
+- Writes files atomically via same-directory `O_EXCL | O_NOFOLLOW` temp files (refusing symlinks) and validates the written hook config through the host's own loader before touching host configs.
+- Generates `<MILESTONE_FLOW_HOME>/config/mcp.json` and prints `mcpServerCommand` (plus ready-to-paste `clientConfigs` under `install --host mcp`). **It does not auto-edit your host's MCP server list.**
+- **Windows note**: Hook installation (`claude-code`, `codex`, `agy`) is refused on Windows with exit code `2` and `hooks_unsupported_on_windows` before any validation or write; use `milestone-flow install --host mcp` instead (live-verified on Windows 11 with Node.js for `install --host mcp`, 6-tool stdio handshake, and `windows-x64.exe` compilation; GitHub Actions Windows CI runs on first public push).
+- **Codex CLI note**: After installing Codex hooks, confirm hook trust manually inside Codex (reported via `notes: ["codex_trust_required"]`).
+
+### 3. Register Local `stdio` MCP (6 Core Tools)
+
+Register the printed `mcpServerCommand` in your IDE/CLI using the templates under [templates/mcp-configs/](templates/mcp-configs/) (`.vscode/mcp.json`, `opencode.json`, or `mcpServers`) and copy the ~15-line [templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md) into your project's agent rule file:
+
+| Tool | Purpose | Mutating? | Model Calls |
+| --- | --- | --- | --- |
+| `mf_status` | Read milestone, card lifecycles, dual-DB budget, pending human decisions, and fences. | Read-only | `0` |
+| `mf_claim_card` | Claim the next ready card inside an Owner-approved run and budget gate (`idempotency_key`). | Yes | `0` |
+| `mf_submit_candidate` | Validate `allowed_paths`, reject symlinks and embedded secrets, freeze canonical SHA-256 + mode `candidate_digest`. | Yes | `0` |
+| `mf_request_review` | Re-verify live bytes match `candidate_digest`, reserve dual-DB `overhead` budget, enqueue D13 `review_outbox`. | Yes | `0` |
+| `mf_get_presentation` | Anti-TOCTOU live byte & mode verification against reviewed `candidate_digest`; returns human acceptance presentation. | Read / Drift-fence | `0` |
+| `mf_recover` | Offline crash reconciliation of promotions, outbox, unresolved obligations, and orphaned holds. | Recovery | `0` |
+
+### 4. Manual Mode (No Background Service Required)
+
+You can run the full Milestone Flow delivery loop locally using only the unified CLI and `stdio` MCP server — no background daemon or model API keys inside Milestone Flow:
+
+```sh
+# 1. Initialize an isolated manual-mode workspace (preview first, then --apply in a real terminal)
+milestone-flow init --workspace /abs/path/to/repo --principal owner:local
+milestone-flow init --workspace /abs/path/to/repo --principal owner:local --apply
+
+# 2. Approve a milestone plan JSON (checks non-overlapping write scopes; preview first, then --apply)
+milestone-flow approve --workspace /abs/path/to/repo --principal owner:local --plan /abs/path/to/plan.json --apply
+
+# 3. Your coding agent claims cards, submits candidates, and requests review via stdio MCP
+#    (mf_status, mf_claim_card, mf_submit_candidate, mf_request_review, mf_get_presentation, mf_recover)
+
+# 4. Review each pending card in your terminal (dry-run preview by default; --apply runs isolated Seatbelt checks on macOS)
+milestone-flow review --workspace /abs/path/to/repo --principal owner:local --pass
+milestone-flow review --workspace /abs/path/to/repo --principal owner:local --pass --apply
+milestone-flow review --workspace /abs/path/to/repo --principal owner:local --changes "Add error test" --apply
+
+# 5. Sign final milestone acceptance or reopen specific cards using the presented challenge_id and 8-char digest prefix
+milestone-flow accept --workspace /abs/path/to/repo --principal owner:local --accept
+milestone-flow accept --workspace /abs/path/to/repo --principal owner:local --accept --challenge-id <id> --apply
+milestone-flow accept --workspace /abs/path/to/repo --principal owner:local --changes "Rework card" --reopen <card_id> --challenge-id <id> --apply
+
+# 6. Revoke MCP workspace write authorization at any time
+milestone-flow revoke --workspace /abs/path/to/repo --principal owner:local --apply
+```
+
+Manual mode guarantees:
+- **Human-only terminal authority**: `init`, `approve`, `review`, `accept`, and `revoke` refuse coding-agent environment markers and non-TTY invocations, log refusals to audit JSONL, and require explicit interactive confirmation (`yes`, or the exact 8-character lowercase hex `candidate_digest` prefix for `accept`).
+- **Frozen-snapshot check isolation**: On macOS, `review --pass --apply` executes card and package checks inside an ephemeral snapshot using **Seatbelt** (`/usr/bin/sandbox-exec`) with `network_policy: "none"`, pure in-memory POSIX symlink validation, and kernel read/write denials on the live workspace and control stores. No unsandboxed fallback is provided; isolated check execution on Linux and Windows remains disabled (`check_isolation_unavailable`) until target-platform isolation is verified.
+- **Immutable mode & cross-store accounting**: Manual workspaces are tracked in a per-user occupancy store (`~/.milestone-flow/control-occupancy/occupancy.sqlite`), cannot be mixed with background-service workspaces, and reconcile dual-DB budget settlements durably via `manual_settlement_journal`. See [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md).
+
+---
+
+## Operations: `doctor`, `trim`, `uninstall`, and Data Locations
+
+All Milestone Flow CLI state lives outside your workspace under `$MILESTONE_FLOW_HOME` (default `~/.milestone-flow`):
+- `bin/milestone-flow` — binary location
+- `config/<host>-mf-<hash>.json` — per-host hook configs
+- `config/mcp.json` — local stdio MCP workspace bindings
+- `logs/<host>-mf-<hash>.jsonl` — metadata-only audit logs (zero prompts, zero commands, zero tool output)
+- `state/agy-mf-<hash>/` — AGY per-conversation fingerprint & cursor files
+
+```sh
+# Strictly read-only health check (zero writes, zero auto-provisioning)
+milestone-flow doctor
+milestone-flow doctor --host claude-code --workspace /abs/path/to/repo
+
+# Rotate audit logs > 5 MiB and remove AGY conversation state older than 30 days (dry-run by default)
+milestone-flow trim
+milestone-flow trim --audit-max-bytes 5242880 --agy-state-max-age-days 30 --apply
+
+# Remove only Milestone Flow hook entries (retains mcp.json, logs, and project data; backs up host config first)
+milestone-flow uninstall --host claude-code --workspace /abs/path/to/repo --apply
+```
+
+---
+
+## Known Limitations (v0.1.0)
+
+- **Bounded version ranges & install-time version trust**: Hooks accept versions within the bounded ranges above and trust the `--host-version` declared at install time rather than probing the live host binary; upgrading past a range boundary disables hooks silently until the version matrix is updated.
+- **Manual MCP & Codex trust registration**: `install` prints `mcpServerCommand` (and `clientConfigs` under `install --host mcp`) without auto-editing host MCP lists; Codex hook trust must be confirmed manually in Codex.
+- **Windows hooks unsupported & WSL2 Docker prerequisite**: Hook installation exits with `hooks_unsupported_on_windows`; use `milestone-flow install --host mcp` on Windows (live-verified on Windows 11 with Node.js, 6-tool stdio MCP handshake, and compiled `windows-x64.exe`). The exported container isolation primitives (`src/platform/container/`) include a WSL2 Docker bridge; when running container checks via WSL2, ensure your default WSL2 user has access to `/var/run/docker.sock` (for example, via the `docker` group). Manual-mode `review --pass --apply` check isolation on Windows and Linux stays disabled (`check_isolation_unavailable`) until container integration is enabled in a subsequent release.
+- **AGY workspace `hooks.json` location**: AGY reads `<workspace>/.agents/hooks.json` inside the workspace directory, where an unsandboxed model could theoretically edit it.
+- **Unsandboxed hosts**: Without container/sandbox isolation, a coding agent with shell access could still modify workspace files directly (which `mf_get_presentation` detects via anti-TOCTOU digest checks).
+- **Public package & single-file binary scope**: Both this public repository and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `init`, `approve`, `review`, `accept`, `revoke`), three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, and container isolation primitives.
+- **Manual-mode check isolation platform coverage**: Frozen-snapshot check execution in `milestone-flow review --pass --apply` currently runs via macOS Seatbelt (`/usr/bin/sandbox-exec`) with `network_policy: "none"`; Linux and Windows isolated check execution fails closed with `check_isolation_unavailable` until container/WSL2 isolation is verified on target hosts.
+- **macOS unsigned beta builds**: Early beta binaries are not Apple Developer ID signed or notarized. Verify `SHA256SUMS` before running; build locally from source (`bun src/release/build.ts --out <dir> --targets host`) or clear quarantine only on the verified directory (`xattr -dr com.apple.quarantine <dir>`). Never disable SIP or global Gatekeeper.
+
+---
+
+## Development, Export & Release Gates
+
+```sh
+npm ci
+npm run typecheck
+npm run verify:export
+npm run test:node
+npm test
+
+# Whitelist OSS export + leak scan + multi-target build (outDir must be empty & outside repo)
+bun src/release/export.ts --out /abs/path/to/export-dir
+bun src/release/leak-scan.ts /abs/path/to/export-dir
+bun src/release/build.ts --out /abs/path/to/release-dir --targets all
+```
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

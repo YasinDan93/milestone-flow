@@ -1,0 +1,265 @@
+name: Milestone Flow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-checks:
+    name: Offline Checks (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node-version: ['22.18', '24']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Whitelist export and leak scan
+        run: npm run verify:export
+
+      - name: Node.js acceptance and conformance suites
+        run: npm run test:node
+
+      - name: Bun acceptance and conformance suites
+        if: matrix.node-version == '24'
+        run: npm test
+
+      - name: Real Docker hardened container smoke (Linux)
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '24'
+        run: |
+          docker pull alpine:3.21
+          PINNED_IMG="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:3.21)"
+          export MF_CI_DOCKER_IMAGE="$PINNED_IMG"
+          node --input-type=module <<'EOF'
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { join } from "node:path";
+            import { runHardenedContainerCheck } from "./src/platform/container/container-runner.ts";
+
+            const image = process.env.MF_CI_DOCKER_IMAGE;
+            assert.ok(image && image.includes("@sha256:"), "expected pinned RepoDigest");
+            const root = mkdtempSync(join(homedir(), ".mf-docker-ci-"));
+            const ws = join(root, "ws");
+            mkdirSync(join(ws, ".milestone-flow"), { recursive: true, mode: 0o755 });
+            writeFileSync(join(ws, "hello.txt"), "ci-docker-ok\n", { mode: 0o644 });
+            writeFileSync(join(ws, ".milestone-flow", "state.sqlite"), "SENSITIVE\n", { mode: 0o600 });
+            const cleanEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+            try {
+              const r1 = runHardenedContainerCheck({
+                runtime: "docker",
+                networkPolicy: "none",
+                image,
+                workspacePath: ws,
+                containerName: "mf-ci-hardening-1",
+                timeoutMs: 15000,
+                env: cleanEnv,
+                argv: [
+                  "/bin/sh",
+                  "-eu",
+                  "-c",
+                  "echo UID=$(id -u); echo HELLO=$(cat /workspace/hello.txt); if (echo x > /workspace/bad) 2>/dev/null; then exit 11; fi; if (echo x > /etc/bad) 2>/dev/null; then exit 12; fi; if test -e /workspace/.milestone-flow/state.sqlite; then exit 13; fi; printf '#!/bin/sh\\nexit 0\\n' > /tmp/t.sh && chmod 700 /tmp/t.sh && /bin/sh /tmp/t.sh; if /tmp/t.sh 2>/dev/null; then exit 14; fi; echo HARDENING_OK",
+                ],
+              });
+              assert.equal(r1.ok, true, JSON.stringify(r1));
+              assert.equal(r1.exitCode, 0);
+              assert.match(r1.outputExcerpt, /UID=65534/);
+              assert.match(r1.outputExcerpt, /HELLO=ci-docker-ok/);
+              assert.match(r1.outputExcerpt, /HARDENING_OK/);
+
+              const r2 = runHardenedContainerCheck({
+                runtime: "docker",
+                networkPolicy: "none",
+                image,
+                workspacePath: ws,
+                containerName: "mf-ci-net-2",
+                timeoutMs: 15000,
+                env: cleanEnv,
+                argv: ["/bin/sh", "-c", "if wget -q -T 2 -O - http://1.1.1.1 2>/dev/null; then exit 21; else echo NET_BLOCKED; fi"],
+              });
+              assert.equal(r2.ok, true, JSON.stringify(r2));
+              assert.equal(r2.exitCode, 0);
+              assert.match(r2.outputExcerpt, /NET_BLOCKED/);
+
+              const r3 = runHardenedContainerCheck({
+                runtime: "docker",
+                networkPolicy: "none",
+                image,
+                workspacePath: ws,
+                containerName: "mf-ci-timeout-3",
+                timeoutMs: 1500,
+                env: cleanEnv,
+                argv: ["/bin/sh", "-c", "sleep 30"],
+              });
+              assert.equal(r3.ok, false);
+              assert.equal(r3.reason, "timeout");
+              assert.equal(r3.cleanupConfirmed, true);
+              const running = execFileSync("docker", ["ps", "--filter", "name=mf-ci-timeout-3", "--format", "{{.Names}}"], { encoding: "utf8", env: cleanEnv }).trim();
+              assert.equal(running, "");
+
+              const fakeTok = ["sk", "CiDockerRedactionCheck012345"].join("-");
+              const r4 = runHardenedContainerCheck({
+                runtime: "docker",
+                networkPolicy: "none",
+                image,
+                workspacePath: ws,
+                containerName: "mf-ci-redact-4",
+                timeoutMs: 15000,
+                env: cleanEnv,
+                argv: ["/bin/sh", "-c", `echo leaked=${fakeTok}; exit 7`],
+              });
+              assert.equal(r4.ok, true);
+              assert.equal(r4.exitCode, 7);
+              assert.equal(r4.outputExcerpt.includes(fakeTok), false);
+            } finally {
+              rmSync(root, { recursive: true, force: true });
+            }
+          EOF
+
+      - name: Build single-file host binary
+        if: matrix.node-version == '24'
+        run: npm run build
+
+  windows-smoke:
+    name: Windows Smoke (Node ${{ matrix.node-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22.18', '24']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Whitelist export and leak scan
+        run: npm run verify:export
+
+      - name: Windows-native acceptance suites (Node.js)
+        run: node --test test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-oss-release.test.mjs
+
+      - name: Windows-portable container and WSL2 isolation tests (Bun)
+        if: matrix.node-version == '24'
+        run: bun test test/acceptance/m2-container-isolation.test.mjs
+
+      - name: Verify CLI version
+        run: node src/cli/main.ts --version
+
+      - name: Verify Windows hook refusal guard, zero writes, MCP install, and live stdio handshake
+        shell: bash
+        run: |
+          node -e '
+          const assert = require("node:assert/strict");
+          const { spawnSync } = require("node:child_process");
+          const { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+          const { homedir } = require("node:os");
+          const { join } = require("node:path");
+          const root = mkdtempSync(join(homedir(), ".mf-win-ci-"));
+          try {
+            const ws = join(root, "ws");
+            const mfHome = join(root, "mf-home");
+            const claudeDir = join(root, "claude");
+            const codexHome = join(root, "codex");
+            const binDir = join(mfHome, "bin");
+            const fakeBin = join(binDir, "milestone-flow.exe");
+            mkdirSync(ws, { recursive: true });
+            mkdirSync(claudeDir, { recursive: true });
+            mkdirSync(codexHome, { recursive: true });
+            mkdirSync(binDir, { recursive: true });
+            writeFileSync(fakeBin, "placeholder");
+            const env = { ...process.env, MILESTONE_FLOW_HOME: mfHome, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexHome };
+            for (const [host, ver] of [["claude-code", "2.1.340"], ["codex", "0.174.0-alpha.17"], ["agy", "1.4.10"]]) {
+              for (const extra of [[], ["--apply"]]) {
+                const r = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", host, "--workspace", ws, "--principal", "owner:ci", "--host-version", ver, "--bin", fakeBin, ...extra], { env, encoding: "utf8" });
+                assert.equal(r.status, 2, host);
+                assert.equal(JSON.parse(r.stdout).error, "hooks_unsupported_on_windows", host);
+                assert.ok(r.stderr.includes("install --host mcp"), r.stderr);
+              }
+            }
+            assert.deepEqual(readdirSync(mfHome), ["bin"]);
+            assert.deepEqual(readdirSync(claudeDir), []);
+            assert.deepEqual(readdirSync(codexHome), []);
+            assert.deepEqual(readdirSync(ws), []);
+
+            // Real Windows MCP install (--apply) + live 6-tool stdio JSON-RPC handshake
+            const mcpApply = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", "mcp", "--workspace", ws, "--principal", "owner:ci", "--bin", fakeBin, "--apply"], { env, encoding: "utf8" });
+            assert.equal(mcpApply.status, 0, mcpApply.stderr);
+            const installed = JSON.parse(mcpApply.stdout);
+            assert.equal(installed.applied, true);
+            assert.ok(installed.mcpServerCommand[0].endsWith("milestone-flow.exe"));
+            assert.equal(existsSync(installed.mcpConfigPath), true);
+
+            const reqLines = [
+              { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "win-ci", version: "1" } } },
+              { jsonrpc: "2.0", method: "notifications/initialized" },
+              { jsonrpc: "2.0", id: 2, method: "tools/list" },
+              { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "mf_status", arguments: {} } },
+            ];
+            const stdio = spawnSync(process.execPath, ["src/cli/main.ts", "mcp", "--config", installed.mcpConfigPath, "--workspace", ws], {
+              env,
+              encoding: "utf8",
+              input: reqLines.map((l) => JSON.stringify(l)).join("\n") + "\n",
+            });
+            assert.equal(stdio.status, 0, stdio.stderr);
+            const replies = stdio.stdout.trim().split("\n").map((l) => JSON.parse(l));
+            const listRep = replies.find((r) => r.id === 2);
+            assert.equal(listRep.result.tools.length, 6);
+            const statusRep = replies.find((r) => r.id === 3);
+            assert.ok(statusRep && statusRep.result && Array.isArray(statusRep.result.content));
+          } finally {
+            rmSync(root, { recursive: true, force: true });
+          }
+          '
+
+      - name: Build single-file windows-x64 binary
+        if: matrix.node-version == '24'
+        run: npm run build

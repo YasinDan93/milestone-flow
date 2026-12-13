@@ -1,0 +1,197 @@
+name: Milestone Flow Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Pre-Release Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Verify tag matches package and CLI version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          BASE_VER="${TAG_VER%%-*}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          CLI_VER="$(node -e "import('./src/cli/version.ts').then((m) => console.log(m.MILESTONE_FLOW_CLI_VERSION))")"
+          echo "tag=${GITHUB_REF_NAME} base=${BASE_VER} pkg=${PKG_VER} cli=${CLI_VER}"
+          test -n "$BASE_VER"
+          test "$BASE_VER" = "$PKG_VER"
+          test "$BASE_VER" = "$CLI_VER"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Verify whitelist export and leak scan
+        run: npm run verify:export
+
+      - name: Node.js tests
+        run: npm run test:node
+
+      - name: Bun tests
+        run: npm test
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            targets: darwin-arm64,darwin-x64
+            artifact: macos
+          - os: ubuntu-latest
+            targets: linux-x64,linux-arm64
+            artifact: linux
+          - os: windows-latest
+            targets: windows-x64
+            artifact: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Verify tag matches package and CLI version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          BASE_VER="${TAG_VER%%-*}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          CLI_VER="$(node -e "import('./src/cli/version.ts').then((m) => console.log(m.MILESTONE_FLOW_CLI_VERSION))")"
+          echo "tag=${GITHUB_REF_NAME} base=${BASE_VER} pkg=${PKG_VER} cli=${CLI_VER}"
+          test -n "$BASE_VER"
+          test "$BASE_VER" = "$PKG_VER"
+          test "$BASE_VER" = "$CLI_VER"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile release binaries
+        shell: bash
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/mf-release-${{ matrix.artifact }}"
+          rm -rf "$OUT_DIR"
+          bun src/release/build.ts --out "$OUT_DIR" --targets "${{ matrix.targets }}"
+          cp "$OUT_DIR/SHA256SUMS" "$OUT_DIR/SHA256SUMS.${{ matrix.artifact }}"
+          rm -f "$OUT_DIR/SHA256SUMS"
+          ls -lh "$OUT_DIR"
+
+      - name: Smoke test host binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/mf-release-${{ matrix.artifact }}"
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "${{ matrix.artifact }}" = "macos" ]; then
+            OUT="$("$OUT_DIR/milestone-flow-${VERSION}-darwin-arm64" --version)"
+          elif [ "${{ matrix.artifact }}" = "linux" ]; then
+            OUT="$("$OUT_DIR/milestone-flow-${VERSION}-linux-x64" --version)"
+          else
+            OUT="$("$OUT_DIR/milestone-flow-${VERSION}-windows-x64.exe" --version)"
+          fi
+          printf '%s\n' "$OUT"
+          FIRST_LINE="$(printf '%s\n' "$OUT" | head -n 1 | tr -d '\r')"
+          test "$FIRST_LINE" = "milestone-flow ${VERSION}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/mf-release-${{ matrix.artifact }}/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Merge and verify unified SHA256SUMS
+        shell: bash
+        run: |
+          cd "${RUNNER_TEMP}/release-assets"
+          cat SHA256SUMS.* | LC_ALL=C sort -k2,2 > SHA256SUMS
+          rm -f SHA256SUMS.*
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create and publish GitHub Release (draft-first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-assets"
+          PRERELEASE_FLAG=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          IS_DRAFT="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft -q .isDraft 2>/dev/null || echo "absent")"
+          if [ "$IS_DRAFT" = "true" ]; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              milestone-flow-* SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          elif [ "$IS_DRAFT" = "absent" ]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              milestone-flow-* SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Milestone Flow ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --draft \
+              ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"}
+          else
+            echo "Release ${GITHUB_REF_NAME} already published; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release edit "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft=false

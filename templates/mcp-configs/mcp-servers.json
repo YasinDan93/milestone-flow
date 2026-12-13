@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "milestone-flow": {
+      "command": "<HOME>/.milestone-flow/bin/milestone-flow",
+      "args": [
+        "mcp",
+        "--config",
+        "<HOME>/.milestone-flow/config/mcp.json",
+        "--workspace",
+        "<ABS_WORKSPACE_PATH>"
+      ]
+    }
+  }
+}

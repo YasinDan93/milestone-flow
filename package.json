@@ -1,0 +1,30 @@
+{
+  "name": "milestone-flow",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Local-first high-reliability AI-native SDLC execution runtime, host hooks, and stdio MCP server",
+  "bin": {
+    "milestone-flow": "src/cli/main.ts"
+  },
+  "engines": {
+    "bun": ">=1.3.14",
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/conformance test/acceptance",
+    "test:node": "node --test test/conformance/cli-qualification-core.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-stdio-mcp-server.test.mjs test/acceptance/m2-mcp-formal-wiring.test.mjs test/acceptance/m2-unified-cli-ops.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-container-isolation.test.mjs",
+    "build": "bun src/release/build.ts --out-tmp --targets host",
+    "leak-scan": "node src/release/export.ts --verify",
+    "verify:export": "node src/release/export.ts --verify"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2"
+  }
+}

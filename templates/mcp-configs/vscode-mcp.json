@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "milestone-flow": {
+      "type": "stdio",
+      "command": "<HOME>/.milestone-flow/bin/milestone-flow",
+      "args": [
+        "mcp",
+        "--config",
+        "<HOME>/.milestone-flow/config/mcp.json",
+        "--workspace",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}
