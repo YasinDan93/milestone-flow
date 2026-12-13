@@ -62,12 +62,12 @@ milestone-flow install --host agy --workspace /絕對路徑/專案目錄 --princ
 - 修改既有宿主設定檔前，先建立 `0600` 權限時間戳備份（`<原路徑>.milestone-flow-backup-<UTC時間>`，同秒重名依序加 `-2`、`-3`）。
 - 所有檔案寫入皆採同目錄 `O_EXCL | O_NOFOLLOW` 原子寫入（拒絕符號連結），並在寫入掛鉤設定後立即以對應宿主載入器自檢，失敗則自動回滾，不碰宿主設定檔。
 - 僅產生獨立的 `<MILESTONE_FLOW_HOME>/config/mcp.json` 並印出 `mcpServerCommand`（`install --host mcp` 亦輸出 `clientConfigs`），**不會自動修改宿主的 MCP 清單**。
-- **Windows 提醒**：Windows 不支援安裝三端掛鉤，執行掛鉤安裝會於檢核與寫入前直接以退出碼 `2` 回傳 `hooks_unsupported_on_windows`；請改用 `milestone-flow install --host mcp`（已於實體 Windows 11 實機驗證純 Node MCP 安裝、6 工具 stdio 握手與 `windows-x64.exe` 建置；Windows GitHub Actions 冒煙待首推實跑）。
+- **Windows 提醒**：Windows 不支援安裝三端掛鉤，執行掛鉤安裝會於檢核與寫入前直接以退出碼 `2` 回傳 `hooks_unsupported_on_windows`；請改用 `milestone-flow install --host mcp`（已於實體 Windows 11 實機驗證純 Node MCP 安裝、6 工具 stdio 握手與 `windows-x64.exe` 建置，並持續執行 GitHub Actions Windows CI）。
 - **Codex CLI 提醒**：安裝完成後需於 Codex 內手動確認掛鉤信任（輸出 `notes` 含 `codex_trust_required`）。
 
 ### 3. 手動登記本機 `stdio` MCP（6 個核心工具）
 
-將 `install` 印出的 `mcpServerCommand` 依 [templates/mcp-configs/](templates/mcp-configs/) 範本登記到你的開發工具，並將約 15 行的通用代理規則（[templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md)）加入專案規則檔：
+將 `install` 印出的 `mcpServerCommand` 依 [templates/mcp-configs/](templates/mcp-configs/) 範本登記到你的開發工具，並將通用代理規則（[templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md)）加入專案規則檔。針對從零設計或複雜交付，亦可選擇性附加 5 階段漸進式架構設計範本（[templates/DESIGN-ARCHITECT-SKILL.md](templates/DESIGN-ARCHITECT-SKILL.md)／[zh-CN](templates/DESIGN-ARCHITECT-SKILL.zh-CN.md)，於目標、技術棧／資料庫、UI 偏好、驗證指令與拆卡提供 3 項附優缺點之方案，並可選接唯讀記憶 MCP），透過 `milestone-flow plan validate` 預檢後再交由真人核准：
 
 | 工具名稱 | 用途 | 是否寫入 | 模型呼叫 |
 | --- | --- | --- | --- |
@@ -87,29 +87,34 @@ milestone-flow install --host agy --workspace /絕對路徑/專案目錄 --princ
 milestone-flow init --workspace /絕對路徑/專案目錄 --principal owner:local
 milestone-flow init --workspace /絕對路徑/專案目錄 --principal owner:local --apply
 
-# 2. 核准里程碑計畫 JSON（檢核寫入範圍不重疊；先預覽，再 --apply）
+# 2. 驗證里程碑計畫 JSON（嚴格唯讀：檢核結構、check_runtime 映像摘要與寫入範圍不重疊，代理可直接呼叫）
+milestone-flow plan validate --plan /絕對路徑/plan.json --workspace /絕對路徑/專案目錄
+
+# 3. 核准里程碑計畫 JSON（檢核寫入範圍不重疊；先預覽，再 --apply）
 milestone-flow approve --workspace /絕對路徑/專案目錄 --principal owner:local --plan /絕對路徑/plan.json --apply
 
-# 3. 編碼代理透過 stdio MCP 領卡、提交候選並請求人工審查
+# 4. 編碼代理透過 stdio MCP 領卡、提交候選並請求人工審查
 #    （mf_status / mf_claim_card / mf_submit_candidate / mf_request_review / mf_get_presentation / mf_recover）
 
-# 4. 人類於真實終端審查待審卡片（預設零寫入預覽；--apply 於 macOS Seatbelt 隔離快照中執行確定性檢查）
+# 5. 人類於真實終端審查待審卡片（預設零寫入預覽；--apply 於隔離快照中執行確定性檢查）
+#    macOS 預設走 Seatbelt；Linux（Docker/Podman）與 Windows（WSL2 Docker/Podman）使用 plan.check_runtime.container_image 或 --check-image <repo>@sha256:...
 milestone-flow review --workspace /絕對路徑/專案目錄 --principal owner:local --pass
 milestone-flow review --workspace /絕對路徑/專案目錄 --principal owner:local --pass --apply
+milestone-flow review --workspace /絕對路徑/專案目錄 --principal owner:local --pass --check-image node@sha256:<64位十六進位> --apply
 milestone-flow review --workspace /絕對路徑/專案目錄 --principal owner:local --changes "請補齊邊界測試" --apply
 
-# 5. 使用呈交回傳的 challenge_id 與 8 位小寫十六進位摘要前綴簽收或退回重開指定卡片
+# 6. 使用呈交回傳的完整 challenge_id（UUID）與終端提示的 8 位小寫十六進位摘要前綴簽收或退回重開指定卡片
 milestone-flow accept --workspace /絕對路徑/專案目錄 --principal owner:local --accept
-milestone-flow accept --workspace /絕對路徑/專案目錄 --principal owner:local --accept --challenge-id <id> --apply
-milestone-flow accept --workspace /絕對路徑/專案目錄 --principal owner:local --changes "需返修" --reopen <card_id> --challenge-id <id> --apply
+milestone-flow accept --workspace /絕對路徑/專案目錄 --principal owner:local --accept --challenge-id <完整UUID> --apply
+milestone-flow accept --workspace /絕對路徑/專案目錄 --principal owner:local --changes "需返修" --reopen <card_id> --challenge-id <完整UUID> --apply
 
-# 6. 隨時撤銷該工作區的 MCP 寫入授權
+# 7. 隨時撤銷該工作區的 MCP 寫入授權
 milestone-flow revoke --workspace /絕對路徑/專案目錄 --principal owner:local --apply
 ```
 
 手動模式核心保證：
 - **僅限真人終端裁決**：`init`、`approve`、`review`、`accept`、`revoke` 皆拒絕編碼代理環境變數標記與非 TTY 呼叫，將拒絕紀錄寫入稽核日誌，且必須人工輸入確認字詞（`yes`，最終驗收 `accept` 須輸入 `candidate_digest` 前 8 位小寫十六進位）。
-- **凍結快照與 Seatbelt 隔離檢查**：macOS 下 `review --pass --apply` 於由記憶體凍結位元組物化的暫存快照中透過 **Seatbelt**（`/usr/bin/sandbox-exec`）執行卡片與套件檢查，嚴格限定 `network_policy: "none"`、純記憶體 POSIX 符號連結鏈驗證，並由核心阻斷對活工作區與控制庫的讀寫，絕不退回無沙箱執行；Linux 與 Windows 隔離檢查於目標主機驗證前維持 fail-closed（回傳 `check_isolation_unavailable`）。
+- **凍結快照與多平台隔離檢查**：`review --pass --apply` 於由記憶體凍結位元組物化的暫存唯讀快照中執行卡片與套件檢查（含純記憶體 POSIX 符號連結鏈驗證）。macOS 預設透過 **Seatbelt**（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行；Linux（Docker/Podman）、Windows（WSL2 Docker/Podman）或顯式啟用時的 macOS 則依 `plan.check_runtime.container_image` 或 `--check-image <repo>@sha256:...` 於加固無特權容器（UID `65534`、`--pull=never`、`--network=none`、`--read-only`、`.milestone-flow` tmpfs 遮蔽、`noexec` `/tmp`，單次容器檢查逾時上限夾緊為 300 秒）中執行。絕不退回無沙箱執行；未設定映像摘要的 Linux／Windows 審查維持 fail-closed 回傳 `check_isolation_unavailable`。
 - **不可變模式與跨庫對帳**：工作區模式登記於使用者級佔用庫（`~/.milestone-flow/control-occupancy/occupancy.sqlite`），與背景服務嚴格互斥；跨庫預算結算透過 `manual_settlement_journal` 持久化並可由 `mf_recover` 對帳復原。詳見 [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md)。
 
 ---
@@ -124,8 +129,9 @@ milestone-flow revoke --workspace /絕對路徑/專案目錄 --principal owner:l
 - `state/agy-mf-<hash>/` — AGY 各工作階段指紋與游標狀態
 
 ```sh
-# 嚴格唯讀健康檢查（零寫入、零自動開通）
+# 嚴格唯讀健康檢查（零寫入、零自動開通；檢查已裝掛鉤，無掛鉤時回退檢查 mcp.json，混合安裝可顯式傳 --host mcp）
 milestone-flow doctor
+milestone-flow doctor --host mcp --workspace /絕對路徑/專案目錄
 milestone-flow doctor --host claude-code --workspace /絕對路徑/專案目錄
 
 # 輪替超過 5 MiB 的一般稽核日誌並清除逾 30 天的 AGY 狀態檔（預設空跑）
@@ -138,15 +144,15 @@ milestone-flow uninstall --host claude-code --workspace /絕對路徑/專案目�
 
 ---
 
-## 已知限制（v0.1.0）
+## 已知限制
 
 - **版本區間與安裝時宣告信任**：掛鉤依上表區間比對，且信任安裝時宣告的 `--host-version` 而非探測宿主實際版本；宿主跨越區間上限後掛鉤會靜默停用，需待新版矩陣更新。
 - **MCP 與 Codex 信任須手動登記**：`install` 僅印出 `mcpServerCommand`（`install --host mcp` 亦輸出 `clientConfigs`），不自動修改宿主 MCP 清單；Codex 掛鉤信任須於 Codex 內手動確認。
-- **Windows 不支援掛鉤與 WSL2 Docker 權限前提**：Windows 掛鉤安裝會直接拒絕並回傳 `hooks_unsupported_on_windows`，請改用 `milestone-flow install --host mcp`（已於實體 Windows 11 實機驗證純 Node 安裝、6 工具 stdio 握手與 `windows-x64.exe` 單檔建置）。公開套件內的容器隔離模組（`src/platform/container/`）提供 WSL2 Docker 橋接能力，透過 WSL2 執行容器檢查時請確保預設使用者具備 `/var/run/docker.sock` 存取權限（例如加入 `docker` 群組）；手動模式 `review --pass --apply` 於 Linux 與 Windows 上的隔離檢查目前維持拒跑（`check_isolation_unavailable`），待後續版本接入容器後端後開放。
+- **Windows 不支援掛鉤與 WSL2 Docker 權限前提**：Windows 掛鉤安裝會直接拒絕並回傳 `hooks_unsupported_on_windows`，請改用 `milestone-flow install --host mcp` 與 `milestone-flow doctor --host mcp --workspace <目錄>`。Windows 上的手動模式容器審查透過 WSL2 Docker／Podman 橋接（可選 `--wsl-distro`）執行，請確保預設 WSL2 使用者具備容器守護程序套接字存取權限（例如加入 `docker` 群組）；實體 Windows 11 + WSL2 Docker 端對端審查（純 Node 與編譯 `windows-x64.exe` 單檔，落庫 `isolation_mode: "wsl2_docker"`）已完成實機驗證。
 - **AGY 掛鉤設定位於工作區內**：AGY 讀取 `<工作區>/.agents/hooks.json`，位於模型可寫目錄內。
 - **無沙箱宿主風險**：在未啟用容器或沙箱隔離的宿主中，模型仍可能直接改動工作區檔案（`mf_get_presentation` 會於驗收前透過防 TOCTOU 摘要檢核攔截漂移）。
-- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`init`/`approve`/`review`/`accept`/`revoke`）、三端薄掛鉤、手動模式人工審查/驗收、本機 `stdio` MCP 服務與容器隔離模組。
-- **手動模式檢查隔離平台範圍**：`milestone-flow review --pass --apply` 目前於 macOS 透過 Seatbelt（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行凍結快照檢查；Linux 與 Windows 隔離檢查於目標主機驗證完成前維持拒跑（`check_isolation_unavailable`）。
+- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`）、三端薄掛鉤、手動模式人工審查／驗收、漸進式架構設計範本、本機 `stdio` MCP 服務與容器隔離模組。
+- **手動模式檢查隔離平台範圍**：`milestone-flow review --pass --apply` 於 macOS 預設透過 Seatbelt（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行；於 Linux（Docker/Podman）與 Windows（WSL2 Docker/Podman）要求顯式指定本機已預先拉取之 `@sha256:` 固定摘要映像（`plan.check_runtime.container_image` 或 `--check-image`，強制 `--pull=never`），未設定時 fail-closed 回傳 `check_isolation_unavailable`。Linux Docker 與實體 Windows 11 + WSL2 Docker 均已完成真實容器端對端驗證。
 - **macOS 未公證測試版**：早期測試版二進位檔未經 Apple Developer ID 簽章與公證；執行前請核對 `SHA256SUMS`，建議自原始碼本機建置或僅對已驗證目錄執行 `xattr -dr com.apple.quarantine <目錄>`，請勿關閉 SIP 或全域 Gatekeeper。
 
 ---

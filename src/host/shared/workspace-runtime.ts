@@ -3,7 +3,21 @@
 // Purely erasable TypeScript (Node & Bun compatible). Zero regex literals.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { tableExists, type StoredAutonomousPlanBody } from "../../application/autonomous-runner-plan.ts";
@@ -1446,10 +1460,105 @@ export function evaluateFormalProjectAuthorizationOnDb(
   return "blank";
 }
 
+const MAX_ZERO_WRITE_SQLITE_BYTES = 256 * 1024 * 1024;
+
+type BoundedFileRead =
+  | { readonly ok: true; readonly buf: Buffer }
+  | { readonly ok: false; readonly missing: boolean };
+
+function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): BoundedFileRead {
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) {
+      return { ok: false, missing: false };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return { ok: false, missing: code === "ENOENT" };
+  }
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  let fd = -1;
+  try {
+    fd = openSync(filePath, openFlags);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) {
+      return { ok: false, missing: false };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(65_536);
+    for (;;) {
+      const n = readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        return { ok: false, missing: false };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return { ok: true, buf: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return { ok: false, missing: code === "ENOENT" };
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function openZeroWriteReadOnlySqliteCopy(
+  dbPath: string,
+): { readonly db: Database.Database; readonly cleanup: () => void } | null {
+  const mainRead = readRegularFileNoFollowBounded(dbPath, MAX_ZERO_WRITE_SQLITE_BYTES);
+  if (!mainRead.ok) {
+    return null;
+  }
+  const walRead = readRegularFileNoFollowBounded(`${dbPath}-wal`, MAX_ZERO_WRITE_SQLITE_BYTES);
+  if (!walRead.ok && !walRead.missing) {
+    return null;
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), "mf-ro-db-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of ephemeral read-only snapshot directory.
+    }
+  };
+  try {
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(tmpDir, 0o700);
+      } catch {
+        // Best-effort permission tightening.
+      }
+    }
+    const copyDbPath = join(tmpDir, "state.sqlite");
+    writeFileSync(copyDbPath, mainRead.buf, { mode: 0o600 });
+    if (walRead.ok && walRead.buf.length > 0) {
+      writeFileSync(`${copyDbPath}-wal`, walRead.buf, { mode: 0o600 });
+    }
+    // Always open the private ephemeral copy in tmpDir with readonly:false so SQLite can cleanly
+    // initialize -shm / replay -wal for WAL-mode databases without ever touching the workspace dir;
+    // then immediately lock queries read-only via PRAGMA query_only = ON.
+    const db = openCompatSqlite(copyDbPath, { readonly: false });
+    db.exec("PRAGMA query_only = ON;");
+    return { db, cleanup };
+  } catch {
+    cleanup();
+    return null;
+  }
+}
+
 export function inspectWorkspaceRuntimeReadOnly(
   workspaceDir: string,
   authenticatedPrincipal: string,
-  options?: { readonly requireExplicitGrant?: boolean },
+  options?: { readonly requireExplicitGrant?: boolean; readonly zeroSideEffects?: boolean },
 ): WorkspaceRuntimeInspection {
   const empty = (authorization: WorkspaceAuthorizationStatus): WorkspaceRuntimeInspection => ({
     authorization,
@@ -1473,8 +1582,18 @@ export function inspectWorkspaceRuntimeReadOnly(
   }
 
   let db: Database.Database | null = null;
+  let cleanupSnapshot: (() => void) | null = null;
   try {
-    db = openCompatSqlite(dbPath, { readonly: true });
+    if (options?.zeroSideEffects === true) {
+      const snap = openZeroWriteReadOnlySqliteCopy(dbPath);
+      if (snap === null) {
+        return empty("unavailable");
+      }
+      db = snap.db;
+      cleanupSnapshot = snap.cleanup;
+    } else {
+      db = openCompatSqlite(dbPath, { readonly: true });
+    }
     if (!tableExists(db, "project_meta")) {
       return empty("blank");
     }
@@ -1634,6 +1753,9 @@ export function inspectWorkspaceRuntimeReadOnly(
       } catch {
         // Ignore close errors.
       }
+    }
+    if (cleanupSnapshot !== null) {
+      cleanupSnapshot();
     }
   }
 }

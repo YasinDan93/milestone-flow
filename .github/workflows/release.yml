@@ -184,7 +184,7 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" \
               milestone-flow-* SHA256SUMS \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "Milestone Flow ${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
               --generate-notes \
               --draft \
               ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"}

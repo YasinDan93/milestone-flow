@@ -20,6 +20,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runMilestoneFlowCli } from '../../src/cli/main.ts';
 import { createMilestoneFlowStdioMcpServer } from '../../src/mcp/stdio-server.ts';
+import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
 
 function setupCliSandbox() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'mf-unified-cli-')));
@@ -74,7 +75,7 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     assert.equal(v1.stderr, '');
     assert.equal(v1.stdout, v2.stdout);
     const lines = v1.stdout.trim().split('\n');
-    assert.equal(lines[0], 'milestone-flow 0.1.0');
+    assert.equal(lines[0], 'milestone-flow 0.2.0');
     assert.ok(lines[1].startsWith('claude-code mf-claude-code-matrix-2026-12-10-v2: 2.1.340'));
     assert.ok(lines[2].startsWith('codex mf-codex-cli-matrix-2026-12-10-v2: 0.174.0-alpha.17'));
     assert.ok(lines[3].startsWith('agy mf-agy-matrix-2026-12-10-v2: 1.4.10, 2.39.0'));
@@ -774,6 +775,166 @@ test('CLI-07: oversized existing mcp.json (>65536 bytes) is rejected across all 
       });
       assert.equal(server.state, 'ready');
     }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-08: doctor supports --host mcp --workspace and MCP-only bare doctor cleanly across POSIX and Windows', () => {
+  const sb = setupCliSandbox();
+  try {
+    const otherWs = join(sb.root, 'other-workspace');
+    mkdirSync(otherWs, { recursive: true });
+
+    // Before installing anything, bare doctor returns ok:false, entries:[]
+    const emptyDoc = runMilestoneFlowCli({
+      argv: ['doctor'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(emptyDoc.exitCode, 1);
+    assert.deepEqual(JSON.parse(emptyDoc.stdout), { action: 'doctor', ok: false, entries: [] });
+
+    // Install MCP-only (no host hooks)
+    const instMcp = runMilestoneFlowCli({
+      argv: ['install', '--host', 'mcp', '--workspace', sb.workspace, '--principal', 'owner:local', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(instMcp.exitCode, 0, instMcp.stderr);
+
+    // 1. Explicit `doctor --host mcp --workspace <bound>` passes with exit 0 & zero writes!
+    const docMcp = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'mcp', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(docMcp.exitCode, 0, docMcp.stdout);
+    const mcpBody = JSON.parse(docMcp.stdout);
+    assert.equal(mcpBody.ok, true);
+    assert.equal(mcpBody.entries.length, 1);
+    assert.equal(mcpBody.entries[0].host, 'mcp');
+    assert.equal(mcpBody.entries[0].configValid, true);
+    assert.equal(mcpBody.entries[0].registered, true);
+    assert.equal(mcpBody.entries[0].authorization, 'blank');
+    assert.equal(existsSync(join(sb.workspace, '.milestone-flow')), false, 'doctor --host mcp must never write workspace files');
+
+    // 2. Bare `doctor` on MCP-only install discovers bound MCP workspaces and exits 0!
+    const bareMcp = runMilestoneFlowCli({
+      argv: ['doctor'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(bareMcp.exitCode, 0, bareMcp.stdout);
+    const bareBody = JSON.parse(bareMcp.stdout);
+    assert.equal(bareBody.ok, true);
+    assert.equal(bareBody.entries.length, 1);
+    assert.equal(bareBody.entries[0].host, 'mcp');
+
+    // 3. Explicit `doctor --host mcp --workspace <unbound>` exits 1 with registered: false
+    const unbound = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'mcp', '--workspace', otherWs],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(unbound.exitCode, 1);
+    const unboundBody = JSON.parse(unbound.stdout);
+    assert.equal(unboundBody.ok, false);
+    assert.equal(unboundBody.entries[0].configValid, true);
+    assert.equal(unboundBody.entries[0].registered, false);
+
+    // 4. `doctor --workspace <ws>` without `--host` returns usage error showing both clear forms
+    const pairErr = runMilestoneFlowCli({
+      argv: ['doctor', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(pairErr.exitCode, 2);
+    assert.ok(pairErr.stderr.includes('doctor --host <claude-code|codex|agy|mcp> --workspace <W>'));
+
+    // 5. Corrupted mcp.json causes both bare doctor and doctor --host mcp to fail closed (exit 1, configValid: false)
+    writeFileSync(join(sb.mfHome, 'config', 'mcp.json'), '{bad json\n', { mode: 0o600 });
+    const badBare = runMilestoneFlowCli({
+      argv: ['doctor'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(badBare.exitCode, 1);
+    assert.equal(JSON.parse(badBare.stdout).entries[0].configValid, false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-09: doctor --host mcp and bare doctor leave zero -wal/-shm sidecars in WAL project directories', () => {
+  const sb = setupCliSandbox();
+  try {
+    // Seed a cleanly checkpointed WAL-mode state.sqlite with ONLY state.sqlite on disk (no -wal/-shm)
+    const mfDir = join(sb.workspace, '.milestone-flow');
+    mkdirSync(mfDir, { recursive: true });
+    const dbPath = join(mfDir, 'state.sqlite');
+    const db = openCompatSqlite(dbPath, { readonly: false });
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE project_meta(singleton INTEGER PRIMARY KEY, project_id TEXT NOT NULL);
+        INSERT INTO project_meta(singleton, project_id) VALUES(1, 'proj-wal-zero-write');
+        CREATE TABLE host_workspace_grants(
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+          principal TEXT NOT NULL,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO host_workspace_grants(singleton, principal, status, updated_at)
+        VALUES(1, 'owner:local', 'active', '2026-12-13T00:00:00.000Z');
+        PRAGMA wal_checkpoint(TRUNCATE);
+      `);
+    } finally {
+      db.close();
+    }
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+    assert.deepEqual(readdirSync(mfDir).sort(), ['state.sqlite']);
+
+    const inst = runMilestoneFlowCli({
+      argv: ['install', '--host', 'mcp', '--workspace', sb.workspace, '--principal', 'owner:local', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(inst.exitCode, 0, inst.stderr);
+
+    // 1. Explicit doctor --host mcp --workspace must return ok + authorization:ok with ZERO new files in .milestone-flow
+    const docMcp = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'mcp', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(docMcp.exitCode, 0, docMcp.stdout);
+    const mcpOut = JSON.parse(docMcp.stdout);
+    assert.equal(mcpOut.ok, true);
+    assert.equal(mcpOut.entries[0].authorization, 'ok');
+    assert.deepEqual(
+      readdirSync(mfDir).sort(),
+      ['state.sqlite'],
+      'doctor --host mcp must not leave state.sqlite-wal or state.sqlite-shm in the project directory',
+    );
+
+    // 2. Bare doctor (MCP fallback) must also leave ZERO sidecar files
+    const docBare = runMilestoneFlowCli({
+      argv: ['doctor'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(docBare.exitCode, 0, docBare.stdout);
+    assert.equal(JSON.parse(docBare.stdout).entries[0].authorization, 'ok');
+    assert.deepEqual(
+      readdirSync(mfDir).sort(),
+      ['state.sqlite'],
+      'bare doctor must not leave state.sqlite-wal or state.sqlite-shm in the project directory',
+    );
   } finally {
     sb.cleanup();
   }

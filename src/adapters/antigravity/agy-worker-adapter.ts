@@ -31,7 +31,10 @@ import {
   redactAgyText,
   resolveAgyExecutable,
 } from './agy-process.ts';
-import { resolveAndVerifyPrelaunchIsolationSettings, verifyAgyIsolationSettingsFile } from './agy-isolation.ts';
+import {
+  resolveAndVerifySessionIsolationSettings,
+  verifyAgyIsolationSettingsFile,
+} from './agy-isolation.ts';
 import {
   probeAgyBehavioralCapabilities,
   readBoundAgyBehaviorReceipt,
@@ -53,6 +56,8 @@ export interface AgyWorkerAdapterOptions {
   behavior_receipt?: AgyBehaviorReceipt | null;
   /** Optional explicit pre-launch `--settings` isolation config path; when supplied, must exist and pass strict verification. */
   isolation_settings_path?: string | null;
+  /** Optional non-wildcard allowed command prefixes for headless `agy 1.5.27` worker sessions (defaults to safe Node/TS tooling). */
+  allowed_commands?: readonly string[];
   /** Optional process-birth inspector override for deterministic PID-reuse/mismatch unit tests. */
   inspect_process?: (pid: number, controlRoot?: string | null) => ReturnType<typeof inspectProcessBirth>;
 }
@@ -123,8 +128,12 @@ export function buildAgyWorkerArgv(input: {
       'ISOLATION_CONFIG_MISSING',
     );
   }
-  const printArg = formatAgyPrintPromptArg(input.prompt);
   const cliMode = input.mode === 'readOnly' ? 'plan' : input.verifiedWorkerMode;
+  const safePrompt =
+    cliMode === 'plan' && input.prompt.trimStart().startsWith('/')
+      ? `Independent read-only task request:\n${input.prompt}`
+      : input.prompt;
+  const printArg = formatAgyPrintPromptArg(safePrompt);
   const argv: string[] = [
     '--output-format',
     'stream-json',
@@ -133,10 +142,12 @@ export function buildAgyWorkerArgv(input: {
     input.settingsPath.trim(),
     '--mode',
     cliMode,
-    '--disable-slash-commands',
-    '--print-timeout',
-    `${Math.max(1, Math.ceil(input.timeoutSeconds))}s`,
   ];
+  // In `agy 1.5.27`, `--disable-slash-commands` disables `--mode plan`; keep it enabled for writable worker modes.
+  if (cliMode !== 'plan') {
+    argv.push('--disable-slash-commands');
+  }
+  argv.push('--print-timeout', `${Math.max(1, Math.ceil(input.timeoutSeconds))}s`);
   const effectiveModel = input.model.trim() && input.model.trim() !== 'default' ? input.model.trim() : AGY_DEFAULT_MODEL;
   argv.push('--model', effectiveModel);
   if (input.reasoningEffort === 'low' || input.reasoningEffort === 'medium' || input.reasoningEffort === 'high') {
@@ -303,7 +314,12 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
         );
       }
 
-      const iso = resolveAndVerifyPrelaunchIsolationSettings(options.isolation_settings_path);
+      const iso = resolveAndVerifySessionIsolationSettings({
+        explicitPath: options.isolation_settings_path,
+        role: request.mode === 'readOnly' ? 'reviewer' : 'worker',
+        workspacePath: safeWorkspace,
+        allowedCommands: options.allowed_commands,
+      });
       let argv: string[];
       let child: ReturnType<typeof spawn>;
       try {

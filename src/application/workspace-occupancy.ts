@@ -446,15 +446,25 @@ function validateWalAndShmCrossCheck(
   // Case A: absent or 0-byte WAL
   if (wal === null || wal.length === 0) {
     if (shm !== null) {
-      if (shm.mxFrame !== 0 || shm.nBackfill !== 0) {
-        return { ok: false, retryable: true, reason: "shm_expects_wal_frames" };
-      }
       if (shm.decodedSzPage !== 0 && shm.decodedSzPage !== pageSize) {
         return { ok: false, retryable: false, reason: "shm_page_size_mismatch" };
       }
       const mainPages = main.length / pageSize;
       if (shm.nPage !== 0 && shm.nPage !== mainPages) {
         return { ok: false, retryable: false, reason: "shm_npage_mismatch_empty_wal" };
+      }
+      // SQLite SQLITE_FCNTL_PERSIST_WAL (enabled by default in bun:sqlite) checkpoints all frames
+      // into main (nBackfill === mxFrame) and truncates -wal to 0 bytes while retaining -shm with
+      // matching page size and page count. Only accept this exact fully-backfilled 0-byte WAL state.
+      const persistWalFullyBackfilled =
+        wal !== null &&
+        wal.length === 0 &&
+        shm.mxFrame > 0 &&
+        shm.nBackfill === shm.mxFrame &&
+        shm.decodedSzPage === pageSize &&
+        shm.nPage === mainPages;
+      if (!persistWalFullyBackfilled && (shm.mxFrame !== 0 || shm.nBackfill !== 0)) {
+        return { ok: false, retryable: true, reason: "shm_expects_wal_frames" };
       }
     }
     return { ok: true, expectedActiveFrames: 0 };

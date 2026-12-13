@@ -1,4 +1,4 @@
-# ADR 003: Strict Independent Review Evidence (D13) and Anti-TOCTOU Acceptance
+# ADR 003: Strict Independent Review Evidence and Anti-TOCTOU Acceptance
 
 - **Status**: Accepted
 - **Date**: 2026-12-08

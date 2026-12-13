@@ -46,7 +46,7 @@ const FORBIDDEN_EXTENSIONS: readonly string[] = Object.freeze([
 ]);
 
 // Constructed via concatenation so this source never triggers itself or secret scanners.
-const SECRET_MARKERS: readonly string[] = Object.freeze([
+export const SECRET_MARKERS: readonly string[] = Object.freeze([
   ["-----BEGIN ", "PRIVATE KEY-----"].join(""),
   ["-----BEGIN RSA ", "PRIVATE KEY-----"].join(""),
   ["-----BEGIN EC ", "PRIVATE KEY-----"].join(""),

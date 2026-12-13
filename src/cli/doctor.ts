@@ -13,6 +13,7 @@ import { loadCodexHookConfig } from "../host/codex/hook-entry.ts";
 import { assessCodexVersion } from "../host/codex/version-matrix.ts";
 import { withMilestoneFlowStorage } from "../host/shared/storage-locator.ts";
 import {
+  isEqualOrWithinPhysical,
   canonicalizeExistingOrParent,
   defaultForbiddenRoots,
   isNonEmptyAbsolutePath,
@@ -24,10 +25,13 @@ import {
   inspectWorkspaceRuntimeReadOnly,
   type WorkspaceAuthorizationStatus,
 } from "../host/shared/workspace-runtime.ts";
+import { inspectMilestoneFlowMcpConfig } from "../mcp/config.ts";
 import { findRegisteredHostCommand } from "./host-config.ts";
 import {
+  defaultBinaryFilePath,
   extractBinaryPathFromCommand,
   hookConfigFilePath,
+  mcpConfigFilePath,
   resolveHostConfigPath,
   resolveMilestoneFlowHome,
   resolveUserHome,
@@ -37,18 +41,21 @@ import {
 } from "./paths.ts";
 import type { CliCommandOutput } from "./trim.ts";
 
+export type DoctorHost = SupportedHost | "mcp";
+
 export interface DoctorCommandInput {
-  readonly host?: SupportedHost;
+  readonly host?: DoctorHost;
   readonly workspace?: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly forbiddenRoots?: readonly string[];
+  readonly platform?: string;
 }
 
 export type DoctorBinaryStatus = "ok" | "missing" | "not_executable" | "unknown";
 export type DoctorAuthorizationStatus = WorkspaceAuthorizationStatus | "unknown";
 
 export interface DoctorEntry {
-  readonly host: SupportedHost;
+  readonly host: DoctorHost;
   readonly workspace: string | null;
   readonly hookConfigPath: string;
   readonly configValid: boolean;
@@ -75,17 +82,15 @@ function parseHostFromConfigFilename(fileName: string): SupportedHost | null {
   return null;
 }
 
-function checkBinaryStatus(command: string | null): DoctorBinaryStatus {
-  if (command === null) return "unknown";
-  const binPath = extractBinaryPathFromCommand(command);
-  if (binPath === null || !isNonEmptyAbsolutePath(binPath)) return "unknown";
+function checkBinaryFilePath(binPath: string, platform: string): DoctorBinaryStatus {
+  if (!isNonEmptyAbsolutePath(binPath)) return "unknown";
   try {
     const st = statSync(binPath);
     if (!st.isFile()) return "missing";
   } catch {
     return "missing";
   }
-  if (process.platform !== "win32") {
+  if (platform !== "win32") {
     try {
       accessSync(binPath, constants.X_OK);
     } catch {
@@ -93,6 +98,13 @@ function checkBinaryStatus(command: string | null): DoctorBinaryStatus {
     }
   }
   return "ok";
+}
+
+function checkBinaryStatus(command: string | null, platform: string): DoctorBinaryStatus {
+  if (command === null) return "unknown";
+  const binPath = extractBinaryPathFromCommand(command);
+  if (binPath === null) return "unknown";
+  return checkBinaryFilePath(binPath, platform);
 }
 
 function assessVersion(host: SupportedHost, version: unknown): boolean {
@@ -109,6 +121,7 @@ function inspectSingleConfig(input: {
   readonly userHome: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly forbiddenRoots: readonly string[];
+  readonly platform: string;
 }): DoctorEntry {
   let configValid = false;
   let workspace: string | null = input.explicitWorkspace;
@@ -192,7 +205,7 @@ function inspectSingleConfig(input: {
           const cmd = findRegisteredHostCommand(input.host, rawHost, marker);
           if (cmd !== null) {
             registered = true;
-            binary = checkBinaryStatus(cmd);
+            binary = checkBinaryStatus(cmd, input.platform);
           }
         }
       } catch {
@@ -206,7 +219,7 @@ function inspectSingleConfig(input: {
   if (configValid && workspace !== null && principal !== null) {
     authorization = withMilestoneFlowStorage(
       { root: input.mfHome, forbiddenRoots: input.forbiddenRoots },
-      () => inspectWorkspaceRuntimeReadOnly(workspace!, principal!).authorization,
+      () => inspectWorkspaceRuntimeReadOnly(workspace!, principal!, { zeroSideEffects: true }).authorization,
     );
   }
 
@@ -223,7 +236,134 @@ function inspectSingleConfig(input: {
   };
 }
 
+function inspectMcpEntries(input: {
+  readonly explicitWorkspace: string | null;
+  readonly mfHome: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly forbiddenRoots: readonly string[];
+  readonly platform: string;
+}): DoctorEntry[] {
+  const mcpPath = mcpConfigFilePath(input.mfHome);
+  const inspected = inspectMilestoneFlowMcpConfig(mcpPath, input.forbiddenRoots, input.env);
+  const defaultBinStatus = checkBinaryFilePath(defaultBinaryFilePath(input.mfHome, input.platform), input.platform);
+  const binary: DoctorBinaryStatus = defaultBinStatus === "missing" ? "unknown" : defaultBinStatus;
+
+  if (input.explicitWorkspace !== null) {
+    if (inspected.status !== "ok") {
+      return [
+        {
+          host: "mcp",
+          workspace: input.explicitWorkspace,
+          hookConfigPath: mcpPath,
+          configValid: false,
+          hostVersion: null,
+          versionSupported: true,
+          registered: false,
+          binary,
+          authorization: "unknown",
+        },
+      ];
+    }
+    const effectiveRoot = inspected.config.storageRoot ?? input.mfHome;
+    const binding = inspected.config.workspaces.find(
+      (w) =>
+        w.realPath === input.explicitWorkspace ||
+        (isEqualOrWithinPhysical(w.realPath, input.explicitWorkspace!) &&
+          isEqualOrWithinPhysical(input.explicitWorkspace!, w.realPath)),
+    );
+    if (binding === undefined) {
+      return [
+        {
+          host: "mcp",
+          workspace: input.explicitWorkspace,
+          hookConfigPath: mcpPath,
+          configValid: true,
+          hostVersion: null,
+          versionSupported: true,
+          registered: false,
+          binary,
+          authorization: "unknown",
+        },
+      ];
+    }
+    const authorization = withMilestoneFlowStorage(
+      { root: effectiveRoot, forbiddenRoots: input.forbiddenRoots },
+      () =>
+        inspectWorkspaceRuntimeReadOnly(binding.realPath, binding.authenticatedPrincipal, { zeroSideEffects: true })
+          .authorization,
+    );
+    return [
+      {
+        host: "mcp",
+        workspace: binding.realPath,
+        hookConfigPath: mcpPath,
+        configValid: true,
+        hostVersion: null,
+        versionSupported: true,
+        registered: true,
+        binary,
+        authorization,
+      },
+    ];
+  }
+
+  if (inspected.status === "missing") {
+    return [];
+  }
+  if (inspected.status === "invalid") {
+    return [
+      {
+        host: "mcp",
+        workspace: null,
+        hookConfigPath: mcpPath,
+        configValid: false,
+        hostVersion: null,
+        versionSupported: true,
+        registered: false,
+        binary,
+        authorization: "unknown",
+      },
+    ];
+  }
+  if (inspected.config.workspaces.length === 0) {
+    return [
+      {
+        host: "mcp",
+        workspace: null,
+        hookConfigPath: mcpPath,
+        configValid: true,
+        hostVersion: null,
+        versionSupported: true,
+        registered: false,
+        binary,
+        authorization: "unknown",
+      },
+    ];
+  }
+  const effectiveRoot = inspected.config.storageRoot ?? input.mfHome;
+  return inspected.config.workspaces.map((binding) => {
+    const authorization = withMilestoneFlowStorage(
+      { root: effectiveRoot, forbiddenRoots: input.forbiddenRoots },
+      () =>
+        inspectWorkspaceRuntimeReadOnly(binding.realPath, binding.authenticatedPrincipal, { zeroSideEffects: true })
+          .authorization,
+    );
+    return {
+      host: "mcp",
+      workspace: binding.realPath,
+      hookConfigPath: mcpPath,
+      configValid: true,
+      hostVersion: null,
+      versionSupported: true,
+      registered: true,
+      binary,
+      authorization,
+    };
+  });
+}
+
 export function runDoctorCommand(input: DoctorCommandInput): CliCommandOutput {
+  const platform = input.platform ?? process.platform;
   const userHome = resolveUserHome(input.env);
   const rawMfHome = resolveMilestoneFlowHome(input.env, userHome);
   const mfHome = canonicalizeExistingOrParent(rawMfHome);
@@ -259,19 +399,32 @@ export function runDoctorCommand(input: DoctorCommandInput): CliCommandOutput {
         stderr: "milestone-flow doctor: workspace_invalid\n",
       };
     }
-    const ns = workspaceProjectNamespace(realWs);
-    const cfgPath = hookConfigFilePath(mfHome, input.host, ns);
-    entries.push(
-      inspectSingleConfig({
-        host: input.host,
-        hookConfigPath: cfgPath,
-        explicitWorkspace: realWs,
-        mfHome,
-        userHome,
-        env: input.env,
-        forbiddenRoots: effectiveForbidden,
-      }),
-    );
+    if (input.host === "mcp") {
+      entries.push(
+        ...inspectMcpEntries({
+          explicitWorkspace: realWs,
+          mfHome,
+          env: input.env,
+          forbiddenRoots: effectiveForbidden,
+          platform,
+        }),
+      );
+    } else {
+      const ns = workspaceProjectNamespace(realWs);
+      const cfgPath = hookConfigFilePath(mfHome, input.host, ns);
+      entries.push(
+        inspectSingleConfig({
+          host: input.host,
+          hookConfigPath: cfgPath,
+          explicitWorkspace: realWs,
+          mfHome,
+          userHome,
+          env: input.env,
+          forbiddenRoots: effectiveForbidden,
+          platform,
+        }),
+      );
+    }
   } else {
     const cfgDir = join(mfHome, "config");
     try {
@@ -291,25 +444,42 @@ export function runDoctorCommand(input: DoctorCommandInput): CliCommandOutput {
               userHome,
               env: input.env,
               forbiddenRoots: effectiveForbidden,
+              platform,
             }),
           );
         }
       }
     } catch {
-      // Missing config directory => entries stays empty => ok = false.
+      // Missing config directory => hook entries stay empty.
+    }
+    if (entries.length === 0) {
+      entries.push(
+        ...inspectMcpEntries({
+          explicitWorkspace: null,
+          mfHome,
+          env: input.env,
+          forbiddenRoots: effectiveForbidden,
+          platform,
+        }),
+      );
     }
   }
 
   const ok =
     entries.length > 0 &&
-    entries.every(
-      (e) =>
+    entries.every((e) => {
+      const binaryOk =
+        e.host === "mcp"
+          ? e.binary === "ok" || e.binary === "unknown"
+          : e.binary === "ok";
+      return (
         e.configValid &&
         e.versionSupported &&
         e.registered &&
-        e.binary === "ok" &&
-        (e.authorization === "ok" || e.authorization === "blank"),
-    );
+        binaryOk &&
+        (e.authorization === "ok" || e.authorization === "blank")
+      );
+    });
 
   return {
     exitCode: ok ? 0 : 1,

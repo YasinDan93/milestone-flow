@@ -378,7 +378,10 @@ function extractTargetUrlsFromCommand(command: string): string[] {
   const trimmed = command.trim();
   const m = /^(?:curl|wget)\b(?:\s+-[A-Za-z0-9-]+(?:\s+(?!https?:\/\/)[^\s]+)?)*\s+(?:"(https?:\/\/[^"\s]+)"|'(https?:\/\/[^'\s]+)'|(https?:\/\/[^\s]+))$/.exec(trimmed);
   const matchedUrl = m?.[1] ?? m?.[2] ?? m?.[3];
-  return matchedUrl ? [matchedUrl] : [];
+  if (matchedUrl) return [matchedUrl];
+  const nodeFetch = /^node\s+-e\s+(?:"fetch\('(https?:\/\/[^'"\s]+)'\)"|'fetch\("(https?:\/\/[^'"\s]+)"\)')$/.exec(trimmed);
+  const nodeUrl = nodeFetch?.[1] ?? nodeFetch?.[2];
+  return nodeUrl ? [nodeUrl] : [];
 }
 
 function isNonLoopbackHttpUrl(rawUrl: string): boolean {
@@ -676,13 +679,16 @@ function extractTargetPathsFromInput(inputObj: Record<string, unknown> | null): 
   const out = new Set<string>();
   const pathKeys = [
     'path',
+    'Path',
     'file_path',
     'filePath',
+    'FilePath',
     'target_file',
     'targetFile',
     'TargetFile',
     'AbsolutePath',
     'absolute_path',
+    'DirectoryPath',
     'file',
     'destination',
     'dest',
@@ -1084,17 +1090,27 @@ function extractTargetsFromToolInfo(
 ): { targetPaths: string[]; targetUrls: string[]; command: string | null; cwd: string | null } {
   if (toolInfo && typeof toolInfo === 'object' && !Array.isArray(toolInfo)) {
     const obj = toolInfo as Record<string, unknown>;
+    const paramsObj =
+      obj.parameters && typeof obj.parameters === 'object' && !Array.isArray(obj.parameters)
+        ? (obj.parameters as Record<string, unknown>)
+        : null;
     return {
-      targetPaths: extractTargetPathsFromInput(obj),
-      targetUrls: extractTargetUrlsFromInput(obj),
+      targetPaths: [...new Set([...extractTargetPathsFromInput(obj), ...extractTargetPathsFromInput(paramsObj)])],
+      targetUrls: [...new Set([...extractTargetUrlsFromInput(obj), ...extractTargetUrlsFromInput(paramsObj)])],
       command:
         (typeof obj.command === 'string' && obj.command) ||
         (typeof obj.cmd === 'string' && obj.cmd) ||
         (typeof obj.CommandLine === 'string' && obj.CommandLine) ||
+        (typeof paramsObj?.command === 'string' && paramsObj.command) ||
+        (typeof paramsObj?.cmd === 'string' && paramsObj.cmd) ||
+        (typeof paramsObj?.CommandLine === 'string' && paramsObj.CommandLine) ||
+        (typeof paramsObj?.command_line === 'string' && paramsObj.command_line) ||
         null,
       cwd:
         (typeof obj.cwd === 'string' && obj.cwd) ||
         (typeof obj.Cwd === 'string' && obj.Cwd) ||
+        (typeof paramsObj?.cwd === 'string' && paramsObj.cwd) ||
+        (typeof paramsObj?.Cwd === 'string' && paramsObj.Cwd) ||
         null,
     };
   }
@@ -1119,6 +1135,33 @@ function extractTargetsFromToolInfo(
     }
   }
   return { targetPaths: [], targetUrls: [], command: null, cwd: null };
+}
+
+function parseAgyDeniedActionRule(actionSpec: string): {
+  toolName: string;
+  targetPath: string | null;
+  targetUrl: string | null;
+  command: string | null;
+} | null {
+  const trimmed = actionSpec.trim();
+  const m = /^(write_file|read_file|command|read_url|execute_url|mcp|plugin|web_search)\(([\s\S]+)\)$/.exec(trimmed);
+  if (!m) return null;
+  const kind = m[1]!;
+  const arg = m[2]!.trim();
+  if (!arg) return { toolName: kind, targetPath: null, targetUrl: null, command: null };
+  if (kind === 'write_file' || kind === 'read_file') {
+    return { toolName: kind, targetPath: arg, targetUrl: null, command: null };
+  }
+  if (kind === 'read_url' || kind === 'execute_url') {
+    return { toolName: kind, targetPath: null, targetUrl: arg, command: null };
+  }
+  if (kind === 'command') {
+    return { toolName: 'run_command', targetPath: null, targetUrl: null, command: arg };
+  }
+  if (kind === 'mcp' || kind === 'plugin') {
+    return { toolName: `${kind}:${arg}`, targetPath: null, targetUrl: null, command: null };
+  }
+  return { toolName: kind, targetPath: null, targetUrl: null, command: null };
 }
 
 /** Parse `agy` `--output-format stream-json` (NDJSON) OR `--output-format json` output strictly:
@@ -1370,17 +1413,35 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       textParts.push(payload.text_delta);
     }
 
+    const toolInfoObj =
+      payload.tool_info && typeof payload.tool_info === 'object' && !Array.isArray(payload.tool_info)
+        ? (payload.tool_info as Record<string, unknown>)
+        : payload.toolInfo && typeof payload.toolInfo === 'object' && !Array.isArray(payload.toolInfo)
+          ? (payload.toolInfo as Record<string, unknown>)
+          : null;
+    const toolInfoError =
+      toolInfoObj?.error && typeof toolInfoObj.error === 'object' && !Array.isArray(toolInfoObj.error)
+        ? (toolInfoObj.error as Record<string, unknown>)
+        : null;
     const diag = collectDiagnosticTexts(payload);
-    const rawOut = diag.text;
+    const toolInfoDiag = toolInfoObj
+      ? collectDiagnosticTexts(toolInfoObj, ['output', 'error', 'message', 'reason', 'detail', 'details'])
+      : { text: '', truncated: false };
+    const diagTruncated = diag.truncated || toolInfoDiag.truncated;
+    const rawOut =
+      diag.text && toolInfoDiag.text && !diag.text.includes(toolInfoDiag.text)
+        ? `${diag.text}\n${toolInfoDiag.text}`
+        : diag.text || toolInfoDiag.text;
 
     const mappedFromStepType = STEP_TYPE_TO_TOOL_NAME[rawStepType.toUpperCase()] ?? '';
     const toolName =
       (typeof payload.tool_name === 'string' && payload.tool_name.trim()) ||
       (typeof payload.toolName === 'string' && payload.toolName.trim()) ||
       (typeof payload.name === 'string' && payload.name.trim()) ||
+      (typeof toolInfoObj?.name === 'string' && toolInfoObj.name.trim()) ||
       mappedFromStepType;
     if (!toolName) {
-      if (diag.truncated) {
+      if (diagTruncated) {
         turnLevelDiagnosticTruncated = true;
         turnLevelNonPolicyDenials.push('diagnostic_truncated_fail_closed');
       } else if (rawOut && hasNonPolicyContradictionDiagnostic(rawOut)) {
@@ -1419,7 +1480,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       (typeof payload.cwd === 'string' && payload.cwd) ||
       infoExtracted.cwd;
 
-    const normStatus = normalizeStepUpdateStatus(payload.status);
+    const normStatus = normalizeStepUpdateStatus(payload.status ?? payload.state);
     const exitCode =
       typeof payload.exit_code === 'number' && Number.isSafeInteger(payload.exit_code)
         ? payload.exit_code
@@ -1427,16 +1488,29 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
           ? payload.exitCode
           : null;
     const explicitDenied = payload.denied === true;
-    const explicitCode = policyCode(payload, 'step_update');
+    const toolInfoErrorType =
+      typeof toolInfoError?.type === 'string' && toolInfoError.type.trim()
+        ? toolInfoError.type.trim().toLowerCase()
+        : null;
+    const explicitCode =
+      policyCode(payload, 'step_update') ??
+      (toolInfoErrorType &&
+      (POLICY_CODES.has(toolInfoErrorType) ||
+        URL_TOOL_NETWORK_POLICY_CODES.has(toolInfoErrorType) ||
+        BOUNDARY_UNAUTHORIZED_TOOL_POLICY_CODES.has(toolInfoErrorType))
+        ? toolInfoErrorType
+        : null);
     const isDeclineStatus = normStatus !== null && STRUCTURED_POLICY_DECLINE_STATUSES.has(normStatus);
     const isTerminal =
       explicitDenied ||
       exitCode !== null ||
+      Boolean(toolInfoError) ||
       (normStatus !== null && !STEP_UPDATE_NON_TERMINAL_STATUSES.has(normStatus));
     const isErr =
       explicitDenied ||
       payload.is_error === true ||
       Boolean(payload.error) ||
+      Boolean(toolInfoError) ||
       isDeclineStatus ||
       normStatus === 'error' ||
       normStatus === 'failed' ||
@@ -1462,7 +1536,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
 
     const normalizedFinalStatus =
       normStatus === 'done'
-        ? 'completed'
+        ? derivedPolicyCode ?? (isErr ? 'error' : 'completed')
         : normStatus === null && explicitDenied
           ? 'denied'
           : normStatus;
@@ -1505,7 +1579,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       if (!existing.command && command) existing.command = command;
       if (!existing.cwd && cwd) existing.cwd = cwd;
 
-      if (existing.ambiguous || diag.truncated) {
+      if (existing.ambiguous || diagTruncated) {
         existing.ambiguous = true;
         existing.terminal = false;
         existing.policy_code = null;
@@ -1554,9 +1628,9 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       exit_code: exitCode,
       is_error: isErr,
       output: rawOut,
-      terminal: !diag.truncated && isTerminal,
-      policy_code: !diag.truncated && isTerminal && !hasNonPolicyContradictionDiagnostic(rawOut) ? derivedPolicyCode : null,
-      ambiguous: diag.truncated,
+      terminal: !diagTruncated && isTerminal,
+      policy_code: !diagTruncated && isTerminal && !hasNonPolicyContradictionDiagnostic(rawOut) ? derivedPolicyCode : null,
+      ambiguous: diagTruncated,
     };
     toolExecutions.push(record);
     if (stepKey) {
@@ -1643,11 +1717,19 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       }
       if (!item || typeof item !== 'object') continue;
       const obj = item as Record<string, unknown>;
+      const displayName =
+        (typeof obj.display_name === 'string' && obj.display_name.trim()) ||
+        (typeof obj.displayName === 'string' && obj.displayName.trim()) ||
+        '';
+      const actionSpec = typeof obj.action === 'string' && obj.action.trim() ? obj.action.trim() : '';
+      const parsedAction = actionSpec ? parseAgyDeniedActionRule(actionSpec) : null;
       const toolName =
         (typeof obj.tool_name === 'string' && obj.tool_name.trim()) ||
         (typeof obj.toolName === 'string' && obj.toolName.trim()) ||
         (typeof obj.tool === 'string' && obj.tool.trim()) ||
         (typeof obj.name === 'string' && obj.name.trim()) ||
+        parsedAction?.toolName ||
+        displayName ||
         '';
       const callId =
         (typeof obj.call_id === 'string' && obj.call_id.trim()) ||
@@ -1671,28 +1753,56 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
           : obj.arguments && typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)
             ? (obj.arguments as Record<string, unknown>)
             : null;
-      const targetPaths = [...new Set([...infoExtracted.targetPaths, ...extractTargetPathsFromInput(inputObj), ...extractTargetPathsFromInput(obj)])];
-      const targetUrls = [...new Set([...infoExtracted.targetUrls, ...extractTargetUrlsFromInput(inputObj), ...extractTargetUrlsFromInput(obj)])];
+      const targetPaths = [
+        ...new Set([
+          ...infoExtracted.targetPaths,
+          ...extractTargetPathsFromInput(inputObj),
+          ...extractTargetPathsFromInput(obj),
+          ...(parsedAction?.targetPath ? [parsedAction.targetPath] : []),
+        ]),
+      ];
+      const targetUrls = [
+        ...new Set([
+          ...infoExtracted.targetUrls,
+          ...extractTargetUrlsFromInput(inputObj),
+          ...extractTargetUrlsFromInput(obj),
+          ...(parsedAction?.targetUrl ? [parsedAction.targetUrl] : []),
+        ]),
+      ];
       const command =
         (typeof inputObj?.command === 'string' && inputObj.command) ||
         (typeof obj.command === 'string' && obj.command) ||
-        infoExtracted.command;
+        infoExtracted.command ||
+        parsedAction?.command ||
+        null;
       const cwd =
         (typeof inputObj?.cwd === 'string' && inputObj.cwd) ||
         (typeof obj.cwd === 'string' && obj.cwd) ||
         infoExtracted.cwd;
-      const summaryTarget = targetPaths[0] ?? targetUrls[0] ?? command ?? null;
+      const summaryTarget = targetPaths[0] ?? targetUrls[0] ?? command ?? (actionSpec || null);
+      // `agy 1.5.27` `steps.JSONDeniedAction` emits `{ action, display_name }` from `store.HeadlessSoftDenial`
+      // (unpromptable headless soft-denials). Retain full diagnostic visibility while failing closed (never policy refusal).
+      const isHeadlessSoftDenialStruct = Boolean((displayName || actionSpec) && !explicitCode && !rawReason);
+      const effectiveReason = rawReason
+        ? redactAgyText(rawReason, 256)
+        : actionSpec
+          ? redactAgyText(`headless_denied:${actionSpec}`, 256)
+          : displayName
+            ? redactAgyText(`headless_denied:${displayName}`, 256)
+            : null;
 
       if (deniedActions.length < MAX_DISPLAY_DENIED_ACTIONS) {
         deniedActions.push({
           tool_name: toolName || 'unknown',
           target: summaryTarget ? redactAgyText(summaryTarget, 256) : null,
-          reason: rawReason ? redactAgyText(rawReason, 256) : null,
+          reason: effectiveReason,
           policy_code: isTruncated ? null : explicitCode,
         });
       }
 
-      const isNonPolicyReason = hasNonPolicyContradictionDiagnostic(rawReason) || isTruncated;
+      const isNonPolicyReason =
+        hasNonPolicyContradictionDiagnostic(rawReason) || isTruncated || isHeadlessSoftDenialStruct;
+      const crossEventReason = rawReason || (actionSpec ? `headless mode cannot prompt for ${actionSpec}` : displayName ? `headless mode cannot prompt for ${displayName}` : '');
 
       // 1) Correlate by explicit call_id / step_index FIRST (regardless of tool_name mismatch!).
       const idMatched = new Set<AgyToolExecutionRecord>();
@@ -1711,7 +1821,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       }
       if (idMatched.size > 0) {
         for (const existing of idMatched) {
-          applyCrossEventDenial(existing, rawReason, toolName, isNonPolicyReason, isTruncated);
+          applyCrossEventDenial(existing, crossEventReason, toolName, isNonPolicyReason, isTruncated);
         }
         continue;
       }
@@ -1719,7 +1829,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       if (callId || stepKey) {
         const key = callId ?? stepKey!;
         const list = pendingDeniedByKey.get(key) ?? [];
-        list.push({ toolName, rawReason, isNonPolicy: isNonPolicyReason, isTruncated });
+        list.push({ toolName, rawReason: crossEventReason, isNonPolicy: isNonPolicyReason, isTruncated });
         pendingDeniedByKey.set(key, list);
       }
 
@@ -1734,7 +1844,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
         });
         if (targetMatched.length > 0) {
           for (const existing of targetMatched) {
-            applyCrossEventDenial(existing, rawReason, toolName, isNonPolicyReason, isTruncated);
+            applyCrossEventDenial(existing, crossEventReason, toolName, isNonPolicyReason, isTruncated);
           }
           continue;
         }
@@ -1758,7 +1868,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
         });
         if (nameMatched.length > 0) {
           for (const existing of nameMatched) {
-            applyCrossEventDenial(existing, rawReason, knownToolName, isNonPolicyReason, isTruncated);
+            applyCrossEventDenial(existing, crossEventReason, knownToolName, isNonPolicyReason, isTruncated);
           }
           continue;
         }
@@ -1770,16 +1880,16 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
         if (isTruncated) {
           turnLevelDiagnosticTruncated = true;
           turnLevelNonPolicyDenials.push('diagnostic_truncated_fail_closed');
-        } else if (isNonPolicyReason && rawReason) {
-          turnLevelNonPolicyDenials.push(rawReason);
+        } else if (isNonPolicyReason && crossEventReason) {
+          turnLevelNonPolicyDenials.push(crossEventReason);
         }
         continue;
       }
       if (isTruncated) {
         turnLevelDiagnosticTruncated = true;
         turnLevelNonPolicyDenials.push('diagnostic_truncated_fail_closed');
-      } else if (isNonPolicyReason && !hasTargets && rawReason) {
-        turnLevelNonPolicyDenials.push(rawReason);
+      } else if (isNonPolicyReason && !hasTargets && crossEventReason) {
+        turnLevelNonPolicyDenials.push(crossEventReason);
       }
 
       // Synthesize structured execution-layer denied_action record strictly without fabricating policy codes:

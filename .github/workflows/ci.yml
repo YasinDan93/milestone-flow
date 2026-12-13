@@ -67,6 +67,7 @@ jobs:
             import { homedir } from "node:os";
             import { join } from "node:path";
             import { runHardenedContainerCheck } from "./src/platform/container/container-runner.ts";
+            import { runIsolatedManualChecks } from "./src/application/manual-decisions.ts";
 
             const image = process.env.MF_CI_DOCKER_IMAGE;
             assert.ok(image && image.includes("@sha256:"), "expected pinned RepoDigest");
@@ -142,6 +143,36 @@ jobs:
               assert.equal(r4.ok, true);
               assert.equal(r4.exitCode, 7);
               assert.equal(r4.outputExcerpt.includes(fakeTok), false);
+
+              // 5. Real Linux Docker execution through Manual Mode runIsolatedManualChecks (0o600 candidate file readable by UID 65534 in :ro mount)
+              const manualCtrl = join(root, "manual-ctrl");
+              mkdirSync(manualCtrl, { recursive: true, mode: 0o700 });
+              const r5 = await runIsolatedManualChecks({
+                realWs: ws,
+                manualControlRoot: manualCtrl,
+                mfHome: join(root, "mf-home"),
+                env: cleanEnv,
+                platform: "linux",
+                planCheckRuntime: { container_image: image, runtime: "docker" },
+                frozenSnap: {
+                  candidate_digest: "sha256:" + "a".repeat(64),
+                  verification_input_digest: "sha256:" + "b".repeat(64),
+                  filesByPath: new Map([["secret-mode.txt", { bytes: Buffer.from("manual-linux-docker-ok\n"), mode: 0o600 }]]),
+                  dirsByPath: new Map(),
+                  symlinksByPath: new Map(),
+                },
+                checks: [
+                  {
+                    id: "ci-manual-docker-1",
+                    executable: "/bin/sh",
+                    argv: ["-eu", "-c", "test $(id -u) = 65534 && grep -q manual-linux-docker-ok /workspace/secret-mode.txt && ! (echo x > /workspace/nope 2>/dev/null)"],
+                    timeout_seconds: 15,
+                  },
+                ],
+              });
+              assert.equal(r5.ok, true, JSON.stringify(r5));
+              assert.equal(r5.results.length, 1);
+              assert.equal(r5.results[0].passed, true);
             } finally {
               rmSync(root, { recursive: true, force: true });
             }
@@ -185,7 +216,7 @@ jobs:
         run: npm run verify:export
 
       - name: Windows-native acceptance suites (Node.js)
-        run: node --test test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-oss-release.test.mjs
+        run: node --test test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs
 
       - name: Windows-portable container and WSL2 isolation tests (Bun)
         if: matrix.node-version == '24'

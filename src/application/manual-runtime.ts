@@ -1276,14 +1276,126 @@ export type FrozenSymlinkValidationResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly path: string; readonly target: string };
 
-/** Purely in-memory POSIX segment-by-segment symlink chain validation over frozen snapshot entries.
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+export function isWindowsDriveAbsolutePath(rawPath: string): boolean {
+  return (
+    rawPath.length >= 3 &&
+    isAsciiAlphaCode(rawPath.charCodeAt(0)) &&
+    rawPath.charCodeAt(1) === 58 &&
+    (rawPath.charCodeAt(2) === 92 || rawPath.charCodeAt(2) === 47)
+  );
+}
+
+function normalizeWindowsSlashes(rawPath: string): string {
+  return rawPath.replaceAll("\\", "/");
+}
+
+function stripTrailingSlashesPreservingRoot(normPath: string, isWinDrive: boolean): string {
+  const minLen = isWinDrive ? 3 : 1;
+  let end = normPath.length;
+  while (end > minLen && normPath.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return normPath.slice(0, end);
+}
+
+function extractRelativeTailWithinRoot(
+  rawPath: string,
+  formalReal: string,
+): { readonly isAbsolutePath: boolean; readonly withinRoot: boolean; readonly relPosix: string } {
+  const formalIsWin = isWindowsDriveAbsolutePath(formalReal);
+  if (formalIsWin) {
+    if (isWindowsDriveAbsolutePath(rawPath)) {
+      const formalNorm = stripTrailingSlashesPreservingRoot(normalizeWindowsSlashes(formalReal), true);
+      const rawNorm = stripTrailingSlashesPreservingRoot(normalizeWindowsSlashes(rawPath), true);
+      const formalLower = formalNorm.toLowerCase();
+      const rawLower = rawNorm.toLowerCase();
+      if (rawLower === formalLower) {
+        return { isAbsolutePath: true, withinRoot: true, relPosix: "" };
+      }
+      const formalPrefixLower = formalLower.endsWith("/") ? formalLower : `${formalLower}/`;
+      if (rawLower.startsWith(formalPrefixLower)) {
+        return { isAbsolutePath: true, withinRoot: true, relPosix: rawNorm.slice(formalPrefixLower.length) };
+      }
+      return { isAbsolutePath: true, withinRoot: false, relPosix: "" };
+    }
+    if (rawPath.startsWith("/") || rawPath.startsWith("\\")) {
+      return { isAbsolutePath: true, withinRoot: false, relPosix: "" };
+    }
+    return { isAbsolutePath: false, withinRoot: false, relPosix: "" };
+  }
+
+  if (rawPath.startsWith("/")) {
+    const formalNorm = stripTrailingSlashesPreservingRoot(formalReal, false);
+    const formalPrefix = formalNorm === "/" ? "/" : `${formalNorm}/`;
+    if (rawPath === formalNorm) {
+      return { isAbsolutePath: true, withinRoot: true, relPosix: "" };
+    }
+    if (rawPath.startsWith(formalPrefix)) {
+      return { isAbsolutePath: true, withinRoot: true, relPosix: rawPath.slice(formalPrefix.length) };
+    }
+    return { isAbsolutePath: true, withinRoot: false, relPosix: "" };
+  }
+  if (isWindowsDriveAbsolutePath(rawPath)) {
+    return { isAbsolutePath: true, withinRoot: false, relPosix: "" };
+  }
+  return { isAbsolutePath: false, withinRoot: false, relPosix: "" };
+}
+
+/** Remap a host workspace path (POSIX or Windows drive-letter + backslash/slash) into the
+ * container mount path (`/workspace` or `/workspace/<posix-rel>`). Paths outside `formalReal`
+ * or bare command names (e.g. `node`, `/bin/sh`) are returned unchanged. */
+export function remapWorkspacePathForContainer(
+  rawPath: string,
+  formalReal: string,
+  containerRoot = "/workspace",
+): string {
+  const extracted = extractRelativeTailWithinRoot(rawPath, formalReal);
+  if (!extracted.isAbsolutePath || !extracted.withinRoot) {
+    return rawPath;
+  }
+  const cleanRoot = stripTrailingSlashesPreservingRoot(containerRoot, false);
+  if (extracted.relPosix.length === 0) {
+    return cleanRoot;
+  }
+  return `${cleanRoot}/${extracted.relPosix}`;
+}
+
+/** Remap a validated frozen symlink target for snapshot materialization (POSIX or Windows host).
+ * In `containerMountMode`, absolute targets inside `formalReal` map to `/workspace/...` and
+ * Windows-style relative backslash separators are normalized to `/` for Linux container resolution. */
+export function remapFrozenSymlinkTarget(
+  rawTarget: string,
+  formalReal: string,
+  targetRoot: string,
+  containerMountMode: boolean,
+): string {
+  const extracted = extractRelativeTailWithinRoot(rawTarget, formalReal);
+  if (extracted.isAbsolutePath && extracted.withinRoot) {
+    const targetIsWin = isWindowsDriveAbsolutePath(targetRoot);
+    const cleanRoot = stripTrailingSlashesPreservingRoot(
+      targetIsWin ? normalizeWindowsSlashes(targetRoot) : targetRoot,
+      targetIsWin,
+    );
+    return extracted.relPosix.length === 0 ? cleanRoot : `${cleanRoot}/${extracted.relPosix}`;
+  }
+  if (containerMountMode && isWindowsDriveAbsolutePath(formalReal)) {
+    return normalizeWindowsSlashes(rawTarget);
+  }
+  return rawTarget;
+}
+
+/** Purely in-memory POSIX/Windows segment-by-segment symlink chain validation over frozen snapshot entries.
  * Never collapses `..` lexically before expanding intermediate symlinks, and verifies remapped
  * absolute targets stay strictly within snapshot root. */
 export function validateFrozenSnapshotSymlinks(
   formalReal: string,
   snap: Pick<ManualFullWorkspaceSnapshot, "filesByPath" | "dirsByPath" | "symlinksByPath">,
 ): FrozenSymlinkValidationResult {
-  const formalPrefix = formalReal.endsWith("/") ? formalReal : `${formalReal}/`;
+  const formalIsWin = isWindowsDriveAbsolutePath(formalReal);
 
   const lookupFrozenKind = (relPath: string): "file" | "directory" | "symlink" | "missing" => {
     if (snap.symlinksByPath.has(relPath)) return "symlink";
@@ -1292,7 +1404,8 @@ export function validateFrozenSnapshotSymlinks(
     return "missing";
   };
 
-  const splitRawSegments = (raw: string): string[] => raw.split("/");
+  const splitRawSegments = (raw: string): string[] =>
+    (formalIsWin ? normalizeWindowsSlashes(raw) : raw).split("/");
 
   const sortedLinks = [...snap.symlinksByPath.entries()].sort((a, b) => compareCodeUnit(a[0], b[0]));
   for (const [linkRel, rawTarget] of sortedLinks) {
@@ -1302,13 +1415,13 @@ export function validateFrozenSnapshotSymlinks(
 
     let cursor: string[];
     let queue: string[];
-    if (rawTarget.startsWith("/")) {
-      if (rawTarget !== formalReal && !rawTarget.startsWith(formalPrefix)) {
+    const initExt = extractRelativeTailWithinRoot(rawTarget, formalReal);
+    if (initExt.isAbsolutePath) {
+      if (!initExt.withinRoot) {
         return { ok: false, path: linkRel, target: rawTarget };
       }
       cursor = [];
-      const tail = rawTarget === formalReal ? "" : rawTarget.slice(formalPrefix.length);
-      queue = tail.length > 0 ? splitRawSegments(tail) : [];
+      queue = initExt.relPosix.length > 0 ? initExt.relPosix.split("/") : [];
     } else {
       const parentRel = dirname(linkRel);
       cursor = parentRel === "." || parentRel === "" ? [] : parentRel.split("/");
@@ -1354,13 +1467,13 @@ export function validateFrozenSnapshotSymlinks(
         if (hopTarget.length === 0 || hopTarget.includes("\0")) {
           return { ok: false, path: linkRel, target: rawTarget };
         }
-        if (hopTarget.startsWith("/")) {
-          if (hopTarget !== formalReal && !hopTarget.startsWith(formalPrefix)) {
+        const hopExt = extractRelativeTailWithinRoot(hopTarget, formalReal);
+        if (hopExt.isAbsolutePath) {
+          if (!hopExt.withinRoot) {
             return { ok: false, path: linkRel, target: rawTarget };
           }
           cursor = [];
-          const hopTail = hopTarget === formalReal ? "" : hopTarget.slice(formalPrefix.length);
-          const hopSegs = hopTail.length > 0 ? splitRawSegments(hopTail) : [];
+          const hopSegs = hopExt.relPosix.length > 0 ? hopExt.relPosix.split("/") : [];
           queue = [...hopSegs, ...queue];
         } else {
           // Relative hop resolves from directory containing the symlink (`cursor` is already that parent!)
@@ -1400,9 +1513,11 @@ export function materializeManualVerificationSnapshot(
   controlRoot: string,
   formalReal: string,
   snap: ManualFullWorkspaceSnapshot,
+  options?: { readonly containerMountMode?: boolean },
 ):
   | { readonly ok: false; readonly path: string; readonly target: string }
   | { readonly ok: true; readonly snapshotDir: string; readonly cleanup: () => void } {
+  const containerMountMode = options?.containerMountMode === true;
   const linkCheck = validateFrozenSnapshotSymlinks(formalReal, snap);
   if (!linkCheck.ok) {
     return linkCheck;
@@ -1411,9 +1526,8 @@ export function materializeManualVerificationSnapshot(
   const baseDir = join(controlRoot, "mcp-verify-snapshots");
   mkdirSync(baseDir, { recursive: true, mode: 0o700 });
   const snapshotDir = resolveExistingPathPosixOrder(mkdtempSync(join(baseDir, "snap-")));
-  chmodSync(snapshotDir, 0o700);
+  chmodSync(snapshotDir, containerMountMode ? 0o755 : 0o700);
 
-  const formalPrefix = formalReal.endsWith("/") ? formalReal : `${formalReal}/`;
   const dirsSortedByDepthAsc = [...snap.dirsByPath.entries()].sort((a, b) => {
     const da = a[0].split("/").length;
     const db = b[0].split("/").length;
@@ -1441,32 +1555,34 @@ export function materializeManualVerificationSnapshot(
       mkdirSync(join(snapshotDir, rel), { recursive: true, mode: 0o700 });
     }
 
-    // 2. Write all regular files from frozen memory and apply exact permissions.
+    // 2. Write all regular files from frozen memory and apply exact permissions
+    //    (in containerMountMode, grant read/exec bits to rootless UID 65534 while Docker mounts `:ro`).
     for (const [rel, fileData] of snap.filesByPath.entries()) {
       const dst = join(snapshotDir, rel);
-      mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
+      mkdirSync(dirname(dst), { recursive: true, mode: containerMountMode ? 0o755 : 0o700 });
       writeFileSync(dst, fileData.bytes);
-      chmodSync(dst, fileData.mode);
+      const effectiveMode = containerMountMode
+        ? (fileData.mode & 0o100) !== 0
+          ? (fileData.mode & 0o777) | 0o555
+          : (fileData.mode & 0o777) | 0o444
+        : fileData.mode;
+      chmodSync(dst, effectiveMode);
     }
 
-    // 3. Recreate validated symlinks (remapping formalReal-prefixed absolute targets into snapshotDir).
+    // 3. Recreate validated symlinks (remapping formalReal-prefixed POSIX or Windows absolute targets into snapshotDir or /workspace).
+    const symlinkTargetRoot = containerMountMode ? "/workspace" : snapshotDir;
     for (const [rel, rawTarget] of snap.symlinksByPath.entries()) {
       const dst = join(snapshotDir, rel);
-      mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
-      let materializedTarget = rawTarget;
-      if (rawTarget.startsWith("/")) {
-        materializedTarget =
-          rawTarget === formalReal
-            ? snapshotDir
-            : `${snapshotDir}/${rawTarget.slice(formalPrefix.length)}`;
-      }
+      mkdirSync(dirname(dst), { recursive: true, mode: containerMountMode ? 0o755 : 0o700 });
+      const materializedTarget = remapFrozenSymlinkTarget(rawTarget, formalReal, symlinkTargetRoot, containerMountMode);
       symlinkSync(materializedTarget, dst);
     }
 
     // 4. Apply exact original directory modes deep-to-shallow.
     for (let i = dirsSortedByDepthAsc.length - 1; i >= 0; i -= 1) {
       const [rel, mode] = dirsSortedByDepthAsc[i]!;
-      chmodSync(join(snapshotDir, rel), mode);
+      const effectiveDirMode = containerMountMode ? (mode & 0o777) | 0o555 : mode;
+      chmodSync(join(snapshotDir, rel), effectiveDirMode);
     }
 
     return { ok: true, snapshotDir, cleanup };

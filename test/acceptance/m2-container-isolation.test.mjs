@@ -776,16 +776,20 @@ test('M2-CONT-07: timeout cleanup confirms absence via pinned rm -f and ps -a wh
     assert.deepEqual(calls1[4], ['-H', 'unix:///var/run/docker.sock', 'rm', '-f', 'mf-check-wsl-race01']);
     assert.deepEqual(calls1[5], ['-H', 'unix:///var/run/docker.sock', 'ps', '-a', '--format', '{{.Names}}']);
 
-    // 2. Container stuck in Created state -> kill exits 1, rm -f removes it and exits 0 -> cleanupConfirmed: true
+    // 2. Container stuck in Created state -> kill exits 1, rm -f removes it and exits 0, ps -a confirms absence -> cleanupConfirmed: true
+    const calls2 = [];
     const removedByRm = runHardenedContainerCheck(baseReq, (args) => {
+      calls2.push(args);
       if (args[0] === 'context') return { status: 0, stdout: 'unix:///var/run/docker.sock\n', stderr: '', timedOut: false, spawnError: null };
       if (args.includes('version')) return { status: 0, stdout: '29.7.2\n', stderr: '', timedOut: false, spawnError: null };
       if (args.includes('run')) return { status: null, stdout: '', stderr: '', timedOut: true, spawnError: null };
       if (args.includes('kill')) return { status: 1, stdout: '', stderr: 'container is not running', timedOut: false, spawnError: null };
       if (args.includes('rm')) return { status: 0, stdout: 'mf-check-wsl-race01\n', stderr: '', timedOut: false, spawnError: null };
+      if (args.includes('ps')) return { status: 0, stdout: 'other-service\n', stderr: '', timedOut: false, spawnError: null };
       return { status: 1, stdout: '', stderr: 'unexpected', timedOut: false, spawnError: null };
     });
     assert.deepEqual(removedByRm, { ok: false, reason: 'timeout', cleanupConfirmed: true });
+    assert.deepEqual(calls2[5], ['-H', 'unix:///var/run/docker.sock', 'ps', '-a', '--format', '{{.Names}}']);
 
     // 3. Container STILL present in `ps -a` after failed kill & rm -f -> MUST remain cleanupConfirmed: false!
     const stillPresent = runHardenedContainerCheck(baseReq, (args) => {
@@ -838,6 +842,18 @@ test('M2-CONT-07: timeout cleanup confirms absence via pinned rm -f and ps -a wh
       return { status: 1, stdout: '', stderr: 'unexpected', timedOut: false, spawnError: null };
     });
     assert.deepEqual(psEnobufs, { ok: false, reason: 'timeout', cleanupConfirmed: false });
+
+    // 7. Comma-separated legacy --link aliases (`mf-check-wsl-race01,web/x`) and rm=0 with container still in ps -a MUST both fail closed!
+    const commaLinkStillPresent = runHardenedContainerCheck(baseReq, (args) => {
+      if (args[0] === 'context') return { status: 0, stdout: 'unix:///var/run/docker.sock\n', stderr: '', timedOut: false, spawnError: null };
+      if (args.includes('version')) return { status: 0, stdout: '29.7.2\n', stderr: '', timedOut: false, spawnError: null };
+      if (args.includes('run')) return { status: null, stdout: '', stderr: '', timedOut: true, spawnError: null };
+      if (args.includes('kill')) return { status: 1, stdout: '', stderr: 'not running', timedOut: false, spawnError: null };
+      if (args.includes('rm')) return { status: 0, stdout: '', stderr: '', timedOut: false, spawnError: null };
+      if (args.includes('ps')) return { status: 0, stdout: 'mf-check-wsl-race01,web/x\n', stderr: '', timedOut: false, spawnError: null };
+      return { status: 1, stdout: '', stderr: 'unexpected', timedOut: false, spawnError: null };
+    });
+    assert.deepEqual(commaLinkStillPresent, { ok: false, reason: 'timeout', cleanupConfirmed: false });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

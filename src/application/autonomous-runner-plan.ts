@@ -13,7 +13,13 @@ import { atomic } from '../storage/project-store.ts';
 import { getEmbeddedSchemaSql } from '../storage/embedded-schemas.ts';
 import { ensureReviewDurabilityTables } from './closeout.ts';
 import { reconcileOrphanedBudgetHolds } from './recovery-holds.ts';
+import { isPinnedImageRef } from '../platform/container/container-runner.ts';
 import { validateCheckNetworkPolicy, type CheckCommandSpec, type VerificationPolicy } from './verification-policy.ts';
+
+export interface ManualCheckRuntimeSpec {
+  readonly container_image: string;
+  readonly runtime?: 'docker' | 'podman';
+}
 
 export interface AutonomousPackageSpec {
   package_id: string;
@@ -54,6 +60,7 @@ export interface AutonomousPlanSpec {
   resource_scope_id?: string;
   budget_limit_units?: number;
   overhead_budget_limit_units?: number;
+  check_runtime?: ManualCheckRuntimeSpec;
 }
 
 export interface StoredAutonomousPlanBody {
@@ -71,6 +78,7 @@ export interface StoredAutonomousPlanBody {
   resource_scope_id: string;
   budget_limit_units: number | null;
   overhead_budget_limit_units?: number | null;
+  check_runtime?: ManualCheckRuntimeSpec;
   approved_by_actor_ref: string;
   approved_by_session_ref: string;
   approved_at: string;
@@ -259,7 +267,10 @@ function validateAndNormalizePlan(
     const id = pkg.package_id.trim();
     if (pkgIds.has(id)) throw new ProtocolError('INVALID_ARGUMENT', `Duplicate package_id: ${id}`);
     pkgIds.add(id);
-    if (Array.isArray(pkg.integration_checks)) {
+    if (pkg.integration_checks !== undefined && pkg.integration_checks !== null) {
+      if (!Array.isArray(pkg.integration_checks)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `Package "${id}" integration_checks must be an array.`);
+      }
       for (const chk of pkg.integration_checks) {
         validateCheckNetworkPolicy(chk?.network_policy, `package "${id}" integration check "${chk?.id ?? ''}"`);
       }
@@ -267,7 +278,7 @@ function validateAndNormalizePlan(
     normalizedPackages.push({
       package_id: id,
       ...(pkg.title ? { title: pkg.title } : {}),
-      ...(pkg.integration_checks ? { integration_checks: pkg.integration_checks } : {}),
+      ...(Array.isArray(pkg.integration_checks) ? { integration_checks: pkg.integration_checks } : {}),
     });
   }
 
@@ -299,6 +310,12 @@ function validateAndNormalizePlan(
       throw new ProtocolError('INVALID_ARGUMENT', `Card ${cid} must declare non-empty allowed_paths.`);
     }
     for (const rel of card.allowed_paths) assertRelPath(rel);
+    if (card.extra_readonly_paths !== undefined) {
+      if (!Array.isArray(card.extra_readonly_paths)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `Card ${cid} extra_readonly_paths must be an array.`);
+      }
+      for (const rel of card.extra_readonly_paths) assertRelPath(rel);
+    }
     if (typeof card.initial_prompt !== 'string' || !card.initial_prompt.trim()) {
       throw new ProtocolError('INVALID_ARGUMENT', `Card ${cid} must declare a non-empty initial_prompt.`);
     }
@@ -369,6 +386,36 @@ function validateAndNormalizePlan(
     normalizedOverheadBudgetLimit = plan.overhead_budget_limit_units;
   }
 
+  let normalizedCheckRuntime: ManualCheckRuntimeSpec | null = null;
+  if (plan.check_runtime !== undefined && plan.check_runtime !== null) {
+    if (typeof plan.check_runtime !== 'object' || Array.isArray(plan.check_runtime)) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'check_runtime must be an object.');
+    }
+    const rawRt = plan.check_runtime as unknown as Record<string, unknown>;
+    for (const key of Object.keys(rawRt)) {
+      if (key !== 'container_image' && key !== 'runtime') {
+        throw new ProtocolError('INVALID_ARGUMENT', `check_runtime contains unknown key: ${key}`);
+      }
+    }
+    if (typeof rawRt.container_image !== 'string' || !isPinnedImageRef(rawRt.container_image)) {
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        'check_runtime.container_image must be a digest-pinned image reference (<repo>@sha256:<64-hex>).',
+      );
+    }
+    let runtime: 'docker' | 'podman' | undefined;
+    if (rawRt.runtime !== undefined) {
+      if (rawRt.runtime !== 'docker' && rawRt.runtime !== 'podman') {
+        throw new ProtocolError('INVALID_ARGUMENT', 'check_runtime.runtime must be "docker" or "podman".');
+      }
+      runtime = rawRt.runtime;
+    }
+    normalizedCheckRuntime = {
+      container_image: rawRt.container_image,
+      ...(runtime !== undefined ? { runtime } : {}),
+    };
+  }
+
   const canonicalPlanPayload = {
     milestone_id: plan.milestone_id.trim(),
     packages: normalizedPackages,
@@ -380,6 +427,7 @@ function validateAndNormalizePlan(
     resource_scope_id: plan.resource_scope_id?.trim() || projectId,
     budget_limit_units: normalizedBudgetLimit,
     ...(normalizedOverheadBudgetLimit !== null ? { overhead_budget_limit_units: normalizedOverheadBudgetLimit } : {}),
+    ...(normalizedCheckRuntime !== null ? { check_runtime: normalizedCheckRuntime } : {}),
   };
   const planDigest = canonicalDigest(canonicalPlanPayload);
 
@@ -398,6 +446,7 @@ function validateAndNormalizePlan(
     resource_scope_id: canonicalPlanPayload.resource_scope_id,
     budget_limit_units: canonicalPlanPayload.budget_limit_units,
     overhead_budget_limit_units: normalizedOverheadBudgetLimit,
+    ...(normalizedCheckRuntime !== null ? { check_runtime: normalizedCheckRuntime } : {}),
     approved_by_actor_ref: actorRef,
     approved_by_session_ref: sessionRef,
     approved_at: new Date().toISOString(),

@@ -55,8 +55,25 @@ import {
   normalizeAutonomousPlan,
   tableExists,
   type AutonomousPlanSpec,
+  type ManualCheckRuntimeSpec,
   type StoredAutonomousPlanBody,
 } from "./autonomous-runner-plan.ts";
+import {
+  CONTAINER_TIMEOUT_MAX_MS,
+  CONTAINER_TIMEOUT_MIN_MS,
+  isPinnedImageRef,
+  isValidContainerRuntime,
+  runHardenedContainerCheck,
+  type ContainerMountTarget,
+  type ContainerProcessExecutor,
+  type ContainerRuntime,
+} from "../platform/container/container-runner.ts";
+import {
+  createWsl2ContainerExecutor,
+  isValidWslDistroName,
+  probeWsl2ContainerReadiness,
+  type WslProcessExecutor,
+} from "../platform/container/wsl2.ts";
 import { assertNoLiveRestoreMaintenanceLock } from "./maintenance-lock.ts";
 import {
   applyManualPostReviewDriftInvalidation,
@@ -71,6 +88,7 @@ import {
   materializeManualVerificationSnapshot,
   normalizeManualReadonlyPromotionDepsInTx,
   reconcileManualSettlementJournal,
+  remapWorkspacePathForContainer,
   stripTrailingSlash,
   validateFrozenSnapshotSymlinks,
   verifyManualMilestoneCompletenessInTx,
@@ -173,6 +191,11 @@ export interface ManualReviewCommandInput {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly forbiddenRoots?: readonly string[];
   readonly platform?: string;
+  readonly checkImage?: string;
+  readonly checkRuntime?: ContainerRuntime;
+  readonly wslDistro?: string;
+  readonly containerExecutor?: ContainerProcessExecutor;
+  readonly wslExecutor?: WslProcessExecutor;
 }
 
 export interface ManualAcceptCommandInput {
@@ -1048,6 +1071,7 @@ function createVolumeSegmentComparator(
     readonly realWs: string;
     readonly mfHome: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly readonlyStrict?: boolean;
   },
 ): {
   readonly areSegmentsEquivalent: (segA: string, segB: string) => boolean;
@@ -1104,6 +1128,9 @@ function createVolumeSegmentComparator(
   };
 
   const probeKernelEquivalence = (segA: string, segB: string): boolean | null => {
+    if (probeOptions.readonlyStrict === true) {
+      return null;
+    }
     if (
       segA === "." ||
       segA === ".." ||
@@ -1206,11 +1233,12 @@ function scopeSegmentsOverlap(
   return true;
 }
 
-function validateManualPlanConstraints(
+export function validateManualPlanConstraints(
   realWs: string,
   plan: AutonomousPlanSpec,
   mfHome: string,
   env?: Readonly<Record<string, string | undefined>>,
+  options?: { readonly readonlyStrict?: boolean },
 ): { readonly ok: true } | { readonly ok: false; readonly error: "review_adapter_not_allowed" | "overlapping_write_scopes" | "approval_commit_failed" } {
   const hasInternalReviewer =
     plan.internal_reviewer_adapter_id !== undefined &&
@@ -1674,6 +1702,7 @@ function validateManualPlanConstraints(
         realWs,
         mfHome,
         ...(env !== undefined ? { env } : {}),
+        ...(options?.readonlyStrict === true ? { readonlyStrict: true } : {}),
       });
       comparators.set(key, comp);
     }
@@ -2211,16 +2240,32 @@ function verifyLockInternalManualGrantAndMaintenance(
   return { ok: true };
 }
 
+type ManualCheckIsolationMode =
+  | "not_required"
+  | "macos_seatbelt"
+  | "container_docker"
+  | "container_podman"
+  | "wsl2_docker"
+  | "wsl2_podman";
+
 function getPackageIntegrationChecks(
   plan: StoredAutonomousPlanBody,
   packageId: string,
-): readonly CheckCommandSpec[] {
+):
+  | { readonly ok: true; readonly checks: readonly CheckCommandSpec[] }
+  | { readonly ok: false; readonly error: "invalid_plan_package_checks" } {
   const pkg = (plan.package_specs ?? []).find((p) => p.package_id === packageId);
-  return Array.isArray(pkg?.integration_checks) ? pkg.integration_checks : [];
+  if (pkg === undefined || pkg.integration_checks === undefined || pkg.integration_checks === null) {
+    return { ok: true, checks: [] };
+  }
+  if (!Array.isArray(pkg.integration_checks)) {
+    return { ok: false, error: "invalid_plan_package_checks" };
+  }
+  return { ok: true, checks: pkg.integration_checks };
 }
 
 type IsolatedChecksOutcome =
-  | { readonly ok: true; readonly results: readonly CheckRunResult[] }
+  | { readonly ok: true; readonly results: readonly CheckRunResult[]; readonly isolationMode: ManualCheckIsolationMode }
   | {
       readonly ok: false;
       readonly kind: "preflight";
@@ -2233,9 +2278,10 @@ type IsolatedChecksOutcome =
       readonly results: readonly CheckRunResult[];
       readonly failedChecks: readonly CheckRunResult[];
       readonly timedOut: boolean;
+      readonly isolationMode: ManualCheckIsolationMode;
     };
 
-async function runIsolatedManualChecks(args: {
+export async function runIsolatedManualChecks(args: {
   readonly realWs: string;
   readonly manualControlRoot: string;
   readonly mfHome: string;
@@ -2243,9 +2289,15 @@ async function runIsolatedManualChecks(args: {
   readonly frozenSnap: ManualFullWorkspaceSnapshot;
   readonly checks: readonly CheckCommandSpec[];
   readonly platform?: string;
+  readonly checkImage?: string;
+  readonly checkRuntime?: ContainerRuntime;
+  readonly wslDistro?: string;
+  readonly planCheckRuntime?: ManualCheckRuntimeSpec;
+  readonly containerExecutor?: ContainerProcessExecutor;
+  readonly wslExecutor?: WslProcessExecutor;
 }): Promise<IsolatedChecksOutcome> {
   if (args.checks.length === 0) {
-    return { ok: true, results: [] };
+    return { ok: true, results: [], isolationMode: "not_required" };
   }
 
   // Preflight 1: Strict network_policy === 'none' ONLY (0 child processes).
@@ -2261,8 +2313,236 @@ async function runIsolatedManualChecks(args: {
     }
   }
 
-  // Preflight 2: Platform isolation check (0 child processes).
+  // Preflight 2: Platform & container isolation routing (0 child processes on invalid/missing config).
   const effectivePlatform = args.platform ?? process.platform;
+  if (args.checkImage !== undefined && !isPinnedImageRef(args.checkImage)) {
+    return {
+      ok: false,
+      kind: "preflight",
+      error: "check_isolation_unavailable",
+      extra: { platform: effectivePlatform, reason: "invalid_container_image" },
+    };
+  }
+  if (args.checkRuntime !== undefined && !isValidContainerRuntime(args.checkRuntime)) {
+    return {
+      ok: false,
+      kind: "preflight",
+      error: "check_isolation_unavailable",
+      extra: { platform: effectivePlatform, reason: "invalid_container_runtime" },
+    };
+  }
+  if (args.wslDistro !== undefined && !isValidWslDistroName(args.wslDistro)) {
+    return {
+      ok: false,
+      kind: "preflight",
+      error: "check_isolation_unavailable",
+      extra: { platform: effectivePlatform, reason: "invalid_distro" },
+    };
+  }
+
+  const useContainer =
+    effectivePlatform === "linux" ||
+    effectivePlatform === "win32" ||
+    args.checkImage !== undefined ||
+    args.checkRuntime !== undefined ||
+    args.containerExecutor !== undefined;
+
+  if (useContainer) {
+    const effectiveImage = args.checkImage ?? args.planCheckRuntime?.container_image;
+    if (effectiveImage === undefined || !isPinnedImageRef(effectiveImage)) {
+      return {
+        ok: false,
+        kind: "preflight",
+        error: "check_isolation_unavailable",
+        extra: {
+          platform: effectivePlatform,
+          reason: effectiveImage === undefined ? "container_image_required" : "invalid_container_image",
+        },
+      };
+    }
+    const effectiveRuntime: ContainerRuntime = args.checkRuntime ?? args.planCheckRuntime?.runtime ?? "docker";
+    if (!isValidContainerRuntime(effectiveRuntime)) {
+      return {
+        ok: false,
+        kind: "preflight",
+        error: "check_isolation_unavailable",
+        extra: { platform: effectivePlatform, reason: "invalid_container_runtime" },
+      };
+    }
+
+    // Pure in-memory POSIX symlink chain validation BEFORE probing any container runtime (0 child processes).
+    const linkValidation = validateFrozenSnapshotSymlinks(args.realWs, args.frozenSnap);
+    if (!linkValidation.ok) {
+      return {
+        ok: false,
+        kind: "preflight",
+        error: "check_snapshot_unsafe_symlink",
+        extra: { path: linkValidation.path, target: linkValidation.target },
+      };
+    }
+
+    let mountTarget: ContainerMountTarget = "local";
+    let execFn: ContainerProcessExecutor | undefined = args.containerExecutor;
+    if (effectivePlatform === "win32") {
+      const wslReadiness = probeWsl2ContainerReadiness({
+        ...(args.wslDistro !== undefined ? { distro: args.wslDistro } : {}),
+        runtime: effectiveRuntime,
+        ...(args.wslExecutor !== undefined ? { wslExecutor: args.wslExecutor } : {}),
+      });
+      if (!wslReadiness.available) {
+        return {
+          ok: false,
+          kind: "preflight",
+          error: "check_isolation_unavailable",
+          extra: {
+            platform: effectivePlatform,
+            reason: wslReadiness.reason,
+            runtime: effectiveRuntime,
+          },
+        };
+      }
+      mountTarget = "wsl2";
+      execFn =
+        args.containerExecutor ??
+        createWsl2ContainerExecutor({
+          distro: wslReadiness.distro,
+          runtime: effectiveRuntime,
+          ...(args.wslExecutor !== undefined ? { wslExecutor: args.wslExecutor } : {}),
+        });
+    }
+
+    const mat = materializeManualVerificationSnapshot(
+      args.manualControlRoot,
+      args.realWs,
+      args.frozenSnap,
+      { containerMountMode: true },
+    );
+    if (!mat.ok) {
+      return {
+        ok: false,
+        kind: "preflight",
+        error: "check_snapshot_unsafe_symlink",
+        extra: { path: mat.path, target: mat.target },
+      };
+    }
+
+    const activeIsolationMode: ManualCheckIsolationMode =
+      effectivePlatform === "win32"
+        ? effectiveRuntime === "podman"
+          ? "wsl2_podman"
+          : "wsl2_docker"
+        : effectiveRuntime === "podman"
+          ? "container_podman"
+          : "container_docker";
+
+    const results: CheckRunResult[] = [];
+    try {
+      for (let i = 0; i < args.checks.length; i += 1) {
+        const spec = args.checks[i]!;
+        const containerExecutable = remapWorkspacePathForContainer(spec.executable, args.realWs, "/workspace");
+        const timeoutMs = Math.min(
+          Math.max(CONTAINER_TIMEOUT_MIN_MS, Math.floor((spec.timeout_seconds ?? 60) * 1000)),
+          CONTAINER_TIMEOUT_MAX_MS,
+        );
+        const containerName = `mf-chk-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+        const out = runHardenedContainerCheck(
+          {
+            runtime: effectiveRuntime,
+            mountTarget,
+            networkPolicy: "none",
+            image: effectiveImage,
+            workspacePath: mat.snapshotDir,
+            argv: [containerExecutable, ...spec.argv],
+            timeoutMs,
+            containerName,
+            env: args.env,
+          },
+          execFn,
+        );
+        if (!out.ok) {
+          if (out.reason === "timeout") {
+            if (!out.cleanupConfirmed) {
+              return {
+                ok: false,
+                kind: "preflight",
+                error: "check_isolation_unavailable",
+                extra: {
+                  platform: effectivePlatform,
+                  reason: "container_cleanup_unconfirmed",
+                  runtime: effectiveRuntime,
+                  check_id: spec.id,
+                },
+              };
+            }
+            const timedOutRes: CheckRunResult = {
+              check_id: spec.id,
+              passed: false,
+              sandbox_applied: true,
+              exit_code: null,
+              signal: "SIGKILL",
+              timed_out: true,
+              duration_ms: timeoutMs,
+              stdout_excerpt: "",
+              stderr_excerpt: "check timed out in isolated container (cleanup confirmed)",
+            };
+            results.push(timedOutRes);
+            return {
+              ok: false,
+              kind: "check_failed",
+              results,
+              failedChecks: [timedOutRes],
+              timedOut: true,
+              isolationMode: activeIsolationMode,
+            };
+          }
+          if (out.reason === "unsupported_network_policy") {
+            return {
+              ok: false,
+              kind: "preflight",
+              error: "unsupported_network_policy",
+              extra: { check_id: spec.id, network_policy: spec.network_policy },
+            };
+          }
+          return {
+            ok: false,
+            kind: "preflight",
+            error: "check_isolation_unavailable",
+            extra: {
+              platform: effectivePlatform,
+              reason: out.reason,
+              runtime: effectiveRuntime,
+            },
+          };
+        }
+        const checkRes: CheckRunResult = {
+          check_id: spec.id,
+          passed: out.exitCode === 0,
+          sandbox_applied: true,
+          exit_code: out.exitCode,
+          signal: null,
+          timed_out: false,
+          duration_ms: out.durationMs,
+          stdout_excerpt: out.outputExcerpt,
+          stderr_excerpt: "",
+        };
+        results.push(checkRes);
+        if (!checkRes.passed) {
+          return {
+            ok: false,
+            kind: "check_failed",
+            results,
+            failedChecks: [checkRes],
+            timedOut: false,
+            isolationMode: activeIsolationMode,
+          };
+        }
+      }
+      return { ok: true, results, isolationMode: activeIsolationMode };
+    } finally {
+      mat.cleanup();
+    }
+  }
+
   if (effectivePlatform !== "darwin") {
     return {
       ok: false,
@@ -2365,10 +2645,11 @@ async function runIsolatedManualChecks(args: {
           results,
           failedChecks: [res],
           timedOut: res.timed_out,
+          isolationMode: "macos_seatbelt",
         };
       }
     }
-    return { ok: true, results };
+    return { ok: true, results, isolationMode: "macos_seatbelt" };
   } catch (err) {
     if (err instanceof ProtocolError && err.code === "UNSUPPORTED_CAPABILITY") {
       return {
@@ -2570,7 +2851,11 @@ export async function runManualReviewCommand(
   const extraReadonlyPaths = Array.isArray(cardSpec.extra_readonly_paths)
     ? [...cardSpec.extra_readonly_paths]
     : [];
-  const pkgIntegrationChecks = getPackageIntegrationChecks(plan, cardSpec.package_id);
+  const pkgChecksRes = getPackageIntegrationChecks(plan, cardSpec.package_id);
+  if (!pkgChecksRes.ok) {
+    return jsonError("review", pkgChecksRes.error);
+  }
+  const pkgIntegrationChecks = pkgChecksRes.checks;
 
   // Strictly read-only preview (ZERO writes, ZERO audit, ZERO child processes!).
   if (!input.apply) {
@@ -2592,11 +2877,24 @@ export async function runManualReviewCommand(
 
     const hasAnyChecks = cardSpec.checks.length > 0 || pkgIntegrationChecks.length > 0;
     const effectivePlatform = input.platform ?? process.platform;
+    const effectiveCheckImage = input.checkImage ?? plan.check_runtime?.container_image;
+    const effectiveCheckRuntime = input.checkRuntime ?? plan.check_runtime?.runtime ?? "docker";
+    const wantsContainer =
+      effectivePlatform === "linux" ||
+      effectivePlatform === "win32" ||
+      input.checkImage !== undefined ||
+      input.checkRuntime !== undefined;
     const isolationMode = !hasAnyChecks
       ? "not_required"
-      : effectivePlatform === "darwin"
-        ? "macos_seatbelt"
-        : "unavailable";
+      : wantsContainer
+        ? effectiveCheckImage !== undefined && isPinnedImageRef(effectiveCheckImage)
+          ? effectivePlatform === "win32"
+            ? `wsl2_${effectiveCheckRuntime}`
+            : `container_${effectiveCheckRuntime}`
+          : "unavailable"
+        : effectivePlatform === "darwin"
+          ? "macos_seatbelt"
+          : "unavailable";
 
     return jsonSuccess({
       action: "review",
@@ -2969,6 +3267,7 @@ export async function runManualReviewCommand(
 
   // Run card-level deterministic checks OUTSIDE manual write lock!
   let cardCheckResults: readonly CheckRunResult[] = [];
+  let cardCheckIsolationMode: ManualCheckIsolationMode = "macos_seatbelt";
   if (cardSpec.checks.length > 0) {
     const checkRun = await runIsolatedManualChecks({
       realWs,
@@ -2978,6 +3277,12 @@ export async function runManualReviewCommand(
       frozenSnap: initialSnap,
       checks: cardSpec.checks,
       ...(input.platform !== undefined ? { platform: input.platform } : {}),
+      ...(input.checkImage !== undefined ? { checkImage: input.checkImage } : {}),
+      ...(input.checkRuntime !== undefined ? { checkRuntime: input.checkRuntime } : {}),
+      ...(input.wslDistro !== undefined ? { wslDistro: input.wslDistro } : {}),
+      ...(plan.check_runtime !== undefined ? { planCheckRuntime: plan.check_runtime } : {}),
+      ...(input.containerExecutor !== undefined ? { containerExecutor: input.containerExecutor } : {}),
+      ...(input.wslExecutor !== undefined ? { wslExecutor: input.wslExecutor } : {}),
     });
     if (!checkRun.ok) {
       if (checkRun.kind === "preflight") {
@@ -3031,7 +3336,7 @@ export async function runManualReviewCommand(
                   source: "manual_cli_review",
                   card_mode: cardMode,
                   timed_out: checkRun.timedOut,
-                  isolation_mode: "macos_seatbelt",
+                  isolation_mode: checkRun.isolationMode,
                   checks: checkRun.results,
                 }),
                 recordedAt,
@@ -3059,6 +3364,7 @@ export async function runManualReviewCommand(
       });
     }
     cardCheckResults = checkRun.results;
+    cardCheckIsolationMode = checkRun.isolationMode;
   }
 
   // Loop: acquire write lock -> verify grant, reconcile settlements, check replay/drift,
@@ -3357,7 +3663,11 @@ export async function runManualReviewCommand(
           // Identify any package integration checks that MUST run outside lock for this exact snapshot!
           const missingTasks: PendingPkgCheckTask[] = [];
           if (ownPackageComplete) {
-            const ownChecks = getPackageIntegrationChecks(plan, liveReq.package_id);
+            const ownChecksRes = getPackageIntegrationChecks(plan, liveReq.package_id);
+            if (!ownChecksRes.ok) {
+              return { kind: "error", error: ownChecksRes.error };
+            }
+            const ownChecks = ownChecksRes.checks;
             const cached = pkgCheckCache.get(liveReq.package_id);
             if (
               ownChecks.length > 0 &&
@@ -3373,7 +3683,11 @@ export async function runManualReviewCommand(
           if (allRunCardsAccepted) {
             for (const pkgId of cardlessPackageIds) {
               if (cardlessAlreadyPassed.has(pkgId)) continue;
-              const checks = getPackageIntegrationChecks(plan, pkgId);
+              const checksRes = getPackageIntegrationChecks(plan, pkgId);
+              if (!checksRes.ok) {
+                return { kind: "error", error: checksRes.error };
+              }
+              const checks = checksRes.checks;
               const cached = pkgCheckCache.get(pkgId);
               if (
                 checks.length > 0 &&
@@ -3458,7 +3772,7 @@ export async function runManualReviewCommand(
                     source: "manual_cli_review",
                     card_mode: cardMode,
                     timed_out: false,
-                    isolation_mode: cardCheckResults.length > 0 ? "macos_seatbelt" : "not_required",
+                    isolation_mode: cardCheckResults.length > 0 ? cardCheckIsolationMode : "not_required",
                     checks: cardCheckResults,
                   }),
                   nowIso,
@@ -3817,6 +4131,12 @@ export async function runManualReviewCommand(
         frozenSnap: outcome.frozenSnap,
         checks: task.checks,
         ...(input.platform !== undefined ? { platform: input.platform } : {}),
+        ...(input.checkImage !== undefined ? { checkImage: input.checkImage } : {}),
+        ...(input.checkRuntime !== undefined ? { checkRuntime: input.checkRuntime } : {}),
+        ...(input.wslDistro !== undefined ? { wslDistro: input.wslDistro } : {}),
+        ...(plan.check_runtime !== undefined ? { planCheckRuntime: plan.check_runtime } : {}),
+        ...(input.containerExecutor !== undefined ? { containerExecutor: input.containerExecutor } : {}),
+        ...(input.wslExecutor !== undefined ? { wslExecutor: input.wslExecutor } : {}),
       });
       if (!pkgRun.ok) {
         if (pkgRun.kind === "preflight") {

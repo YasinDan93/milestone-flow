@@ -868,9 +868,6 @@ function tryKillContainer(executor: ContainerProcessExecutor, containerName: str
       timeoutMs: KILL_TIMEOUT_MS,
       maxBufferBytes: PROBE_BUFFER_BYTES,
     });
-    if (rmRes.spawnError === null && !rmRes.timedOut && rmRes.status === 0) {
-      return true;
-    }
     if (rmRes.spawnError !== null || rmRes.timedOut) {
       return false;
     }
@@ -883,9 +880,14 @@ function tryKillContainer(executor: ContainerProcessExecutor, containerName: str
     }
     const lines = psRes.stdout.split("\n");
     for (let i = 0; i < lines.length; i += 1) {
-      const name = lines[i]!.trim();
-      if (name === containerName || name === `/${containerName}`) {
-        return false;
+      const line = lines[i]!.trim();
+      if (line.length === 0) continue;
+      const aliases = line.split(",");
+      for (let j = 0; j < aliases.length; j += 1) {
+        const name = aliases[j]!.trim();
+        if (name === containerName || name === `/${containerName}`) {
+          return false;
+        }
       }
     }
     return true;

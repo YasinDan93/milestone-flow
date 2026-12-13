@@ -109,6 +109,8 @@ const SINGLE_FILES: readonly string[] = Object.freeze([
   "test/acceptance/m2-unified-cli-ops.test.mjs",
   "test/acceptance/m2-oss-release.test.mjs",
   "test/acceptance/m2-container-isolation.test.mjs",
+  "test/acceptance/m2-plan-validate.test.mjs",
+  "test/acceptance/m2-manual-container-review.test.mjs",
 ]);
 
 const WHITELIST_DIRS: readonly string[] = Object.freeze([

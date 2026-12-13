@@ -28,9 +28,10 @@ import {
   SUPPORTED_CODEX_CLI_VERSIONS,
 } from "../host/codex/version-matrix.ts";
 import { runMilestoneFlowMcpBin } from "../mcp/bin.ts";
-import { runDoctorCommand } from "./doctor.ts";
+import { runDoctorCommand, type DoctorHost } from "./doctor.ts";
 import { runInstallCommand, runInstallMcpCommand, runUninstallCommand } from "./install.ts";
 import { isSupportedHost, type SupportedHost } from "./paths.ts";
+import { runPlanValidateCommand } from "./plan-validate.ts";
 import {
   DEFAULT_AGY_STATE_MAX_AGE_DAYS,
   DEFAULT_AUDIT_MAX_BYTES,
@@ -61,13 +62,15 @@ const USAGE_TEXT = [
   "  install --host <H> --workspace <W> --principal <P> --host-version <V> [--agy-data-dir <D>] [--bin <B>] [--apply]",
   "  install --host mcp --workspace <W> --principal <P> [--bin <B>] [--apply]",
   "  uninstall --host <H> --workspace <W> [--apply]",
-  "  doctor [--host <H> --workspace <W>]",
+  "  doctor",
+  "  doctor --host <claude-code|codex|agy|mcp> --workspace <W>",
   "  trim [--audit-max-bytes <N>] [--agy-state-max-age-days <D>] [--apply]",
   "  mcp --config <path> [--workspace <path>]",
   "  init --workspace <W> --principal <P> [--apply]",
+  "  plan validate --plan <F> [--workspace <W>]",
   "  approve --workspace <W> --principal <P> --plan <F> [--apply]",
   "  revoke --workspace <W> --principal <P> [--apply]",
-  "  review --workspace <W> --principal <P> [--card <C>] [--request-id <R>] (--pass | --changes <text>) [--apply]",
+  "  review --workspace <W> --principal <P> [--card <C>] [--request-id <R>] (--pass [--check-image <repo@sha256:...>] [--check-runtime <docker|podman>] [--wsl-distro <D>] | --changes <text>) [--apply]",
   "  accept --workspace <W> --principal <P> [--challenge-id <id>] (--accept | --changes <text> --reopen <c1,c2>) [--apply]",
 ].join("\n") + "\n";
 
@@ -259,11 +262,16 @@ export function runMilestoneFlowCli(
     if (hasHost !== hasWorkspace) {
       return usageError();
     }
-    let host: SupportedHost | undefined;
+    let host: DoctorHost | undefined;
     if (hasHost) {
       const rawHost = parsed.values.get("--host");
-      if (!isSupportedHost(rawHost)) return usageError();
-      host = rawHost;
+      if (rawHost === "mcp") {
+        host = "mcp";
+      } else if (isSupportedHost(rawHost)) {
+        host = rawHost;
+      } else {
+        return usageError();
+      }
     }
     const workspace = parsed.values.get("--workspace");
     return runDoctorCommand({
@@ -271,6 +279,7 @@ export function runMilestoneFlowCli(
       ...(workspace !== undefined ? { workspace } : {}),
       env: input.env,
       ...(input.forbiddenRoots !== undefined ? { forbiddenRoots: input.forbiddenRoots } : {}),
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
     });
   }
 
@@ -304,6 +313,28 @@ export function runMilestoneFlowCli(
       apply: parsed.bools.has("--apply"),
       env: input.env,
       ...(input.now !== undefined ? { now: input.now } : {}),
+    });
+  }
+
+  if (cmd === "plan") {
+    if (rest.length < 1 || rest[0] !== "validate") {
+      return usageError();
+    }
+    const parsed = parseFlags(
+      rest.slice(1),
+      new Set(["--plan", "--workspace"]),
+      new Set(),
+    );
+    if (parsed === null) return usageError();
+    const rawPlan = parsed.values.get("--plan");
+    if (rawPlan === undefined) return usageError();
+    const rawWorkspace = parsed.values.get("--workspace");
+    return runPlanValidateCommand({
+      planPath: rawPlan,
+      ...(rawWorkspace !== undefined ? { workspace: rawWorkspace } : {}),
+      env: input.env,
+      ...(input.forbiddenRoots !== undefined ? { forbiddenRoots: input.forbiddenRoots } : {}),
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
     });
   }
 
@@ -434,7 +465,16 @@ export async function runMilestoneFlowCliAsync(
   if (cmd === "review") {
     const parsed = parseFlags(
       rest,
-      new Set(["--workspace", "--principal", "--card", "--request-id", "--changes"]),
+      new Set([
+        "--workspace",
+        "--principal",
+        "--card",
+        "--request-id",
+        "--changes",
+        "--check-image",
+        "--check-runtime",
+        "--wsl-distro",
+      ]),
       new Set(["--pass", "--apply"]),
     );
     if (parsed === null) return usageError();
@@ -444,6 +484,9 @@ export async function runMilestoneFlowCliAsync(
     const rawChanges = parsed.values.get("--changes");
     const rawCard = parsed.values.get("--card");
     const rawRequestId = parsed.values.get("--request-id");
+    const rawCheckImage = parsed.values.get("--check-image");
+    const rawCheckRuntime = parsed.values.get("--check-runtime");
+    const rawWslDistro = parsed.values.get("--wsl-distro");
     if (rawWorkspace === undefined || rawPrincipal === undefined) {
       return usageError();
     }
@@ -453,6 +496,15 @@ export async function runMilestoneFlowCliAsync(
     if (rawChanges !== undefined && rawChanges.trim().length === 0) {
       return usageError();
     }
+    if (
+      !hasPass &&
+      (rawCheckImage !== undefined || rawCheckRuntime !== undefined || rawWslDistro !== undefined)
+    ) {
+      return usageError();
+    }
+    if (rawCheckRuntime !== undefined && rawCheckRuntime !== "docker" && rawCheckRuntime !== "podman") {
+      return usageError();
+    }
     return await runManualReviewCommand({
       workspace: rawWorkspace,
       principal: rawPrincipal,
@@ -460,6 +512,9 @@ export async function runMilestoneFlowCliAsync(
       ...(rawRequestId !== undefined ? { requestId: rawRequestId } : {}),
       decision: hasPass ? "pass" : "changes_requested",
       ...(rawChanges !== undefined ? { feedback: rawChanges } : {}),
+      ...(rawCheckImage !== undefined ? { checkImage: rawCheckImage } : {}),
+      ...(rawCheckRuntime !== undefined ? { checkRuntime: rawCheckRuntime } : {}),
+      ...(rawWslDistro !== undefined ? { wslDistro: rawWslDistro } : {}),
       apply: parsed.bools.has("--apply"),
       env: input.env,
       ...(input.forbiddenRoots !== undefined ? { forbiddenRoots: input.forbiddenRoots } : {}),

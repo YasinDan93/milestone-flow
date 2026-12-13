@@ -117,8 +117,8 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
     'linux-arm64',
     'windows-x64',
   ]);
-  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.1.0-darwin-arm64');
-  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.1.0-windows-x64.exe');
+  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.2.0-darwin-arm64');
+  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.2.0-windows-x64.exe');
   assert.deepEqual(runOssBuild(pkgRoot, 'relative/out', ['darwin-arm64']), { ok: false, reason: 'out_invalid' });
   assert.deepEqual(runOssBuild(pkgRoot, join(tmpdir(), 'mf-nonexistent-build-target-check'), ['bad-target']), {
     ok: false,
@@ -308,6 +308,7 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
       'gh release create',
       'GH_REPO: ${{ github.repository }}',
       '--repo "${GITHUB_REPOSITORY}"',
+      '--title "${GITHUB_REF_NAME}"',
       '--draft',
       '--draft=false',
       '--prerelease',
@@ -317,18 +318,32 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
     }
 
     const exportedChangelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
-    assert.ok(exportedChangelog.includes('0.1.0') && exportedChangelog.includes('Manual Mode'));
+    assert.ok(exportedChangelog.includes('## [0.2.0]') && exportedChangelog.includes('0.1.0') && exportedChangelog.includes('Manual Mode'));
     for (const bound of ['>= 2.1.340', '>= 0.174.0-alpha.17', '>= 1.4.10', '>= 2.39.0']) {
       assert.ok(exportedChangelog.includes(bound), `exported CHANGELOG.md missing exact host lower bound ${bound}`);
     }
     assert.equal(exportedChangelog.includes('qualify-codex'), false, 'exported CHANGELOG.md must not mention unexported daemon endpoints');
     assert.equal(exportedChangelog.includes('7-step offline restore'), false, 'exported CHANGELOG.md must not mention unexported restore flow');
+    assert.equal(exportedChangelog.includes('`wsl_distro`'), false, 'exported CHANGELOG.md must not list unsupported plan field wsl_distro');
+    assert.ok(exportedChangelog.includes('--wsl-distro'), 'exported CHANGELOG.md should document CLI --wsl-distro flag');
+    assert.ok(
+      exportedChangelog.includes('when no hook configs are installed'),
+      'exported CHANGELOG.md should state exact bare doctor MCP fallback behavior',
+    );
+    assert.ok(
+      exportedChangelog.includes('300s'),
+      'exported CHANGELOG.md should document the 300s container check timeout clamp',
+    );
 
     for (const readme of ['README.md', 'README.zh-CN.md', 'README.zh-TW.md']) {
       const doc = readFileSync(join(exportDir, readme), 'utf8');
       assert.equal(doc.includes('not yet been live-verified on a physical Windows host'), false, `${readme} must not keep stale Windows verification contradiction`);
+      assert.equal(doc.includes('awaits target-host verification on physical Windows 11'), false, `${readme} must reflect completed Windows 11 WSL2 live verification`);
       assert.equal(doc.includes('尚未在 Windows 真机验证'), false, `${readme} must not keep stale Windows verification contradiction`);
+      assert.equal(doc.includes('仍待真机确认'), false, `${readme} must reflect completed Windows 11 WSL2 live verification`);
       assert.equal(doc.includes('尚未在 Windows 實體主機驗證'), false, `${readme} must not keep stale Windows verification contradiction`);
+      assert.equal(doc.includes('仍待實機確認'), false, `${readme} must reflect completed Windows 11 WSL2 live verification`);
+      assert.ok(doc.includes('300s') || doc.includes('300 秒'), `${readme} should document the 300s container check timeout clamp`);
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -2,6 +2,31 @@
 
 All notable changes to **Milestone Flow** are documented in this file.
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- **MCP-Only Diagnostics (`milestone-flow doctor --host mcp --workspace <dir>`)**:
+  - `doctor` now supports `--host mcp --workspace <dir>` for strictly read-only verification of `mcp.json` workspace bindings without requiring host hooks.
+  - Bare `milestone-flow doctor` inspects installed hook configs and falls back to `mcp.json` bindings when no hook configs are installed (in mixed hook + MCP installations, pass `--host mcp --workspace <dir>` to inspect MCP bindings directly); usage help clarifies paired `--host`/`--workspace` syntax.
+  - Reads project SQLite state through an ephemeral private copy (`PRAGMA query_only = ON`), guaranteeing zero `-wal`/`-shm` sidecar writes to inspected WAL workspaces.
+- **Read-Only Plan Validation (`milestone-flow plan validate`)**:
+  - New `milestone-flow plan validate --plan <file> [--workspace <dir>]` CLI performs strictly read-only, zero-probe schema, pinned `check_runtime` image digest, non-array `integration_checks` rejection, >300s container timeout warning, and manual non-overlapping write-scope validation (callable directly by coding agents prior to Owner approval).
+  - Fails fast with zero secret echo (`milestone_id: null`, `summary: null`) across the full `leak-scan` secret marker set.
+- **Progressive 5-Stage Design Architect Templates (`templates/DESIGN-ARCHITECT-SKILL.{md,zh-CN.md}`)**:
+  - Optional bilingual skill templates guiding coding agents through progressive project design (goals, tech stack/DB/architecture, UI & visual preferences, check commands, and card breakdown) with 3 curated options + pros/cons per decision and optional vendor-agnostic Memory-MCP preference lookup before running `plan validate`.
+  - Updated `templates/UNIVERSAL-AGENT-RULE.{md,zh-CN.md}` to reference the optional Design Architect template and `plan validate`.
+- **Linux (Docker/Podman) & Windows (WSL2 Docker/Podman) Manual Review Check Isolation**:
+  - Added optional `check_runtime` (`container_image`, optional `runtime`: `"docker" | "podman"`) schema to milestone plans (preserving existing `plan_digest` hashes when omitted) and `--check-image` / `--check-runtime` / `--wsl-distro` CLI flags on `milestone-flow review --pass`.
+  - Wired hardened rootless UID `65534` container execution (`--pull=never`, `--network=none`, `--read-only`, `:ro` ephemeral snapshot with `.milestone-flow` tmpfs masking, `noexec` `/tmp`, Windows drive/backslash path and symlink remapping to `/workspace/...`, and container check timeouts clamped to at most 300s) into manual card and package checks on Linux, Windows (live-verified on physical Windows 11 + WSL2 Docker), and opt-in macOS, while keeping macOS Seatbelt as the default and fail-closed `check_isolation_unavailable` when unconfigured.
+  - Persists the exact executed `isolation_mode` (`macos_seatbelt`, `container_docker`, `container_podman`, `wsl2_docker`, `wsl2_podman`) on both passing and failing `verification_receipts`.
+
+### Improved
+- **Container Timeout Cleanup & Cross-Runtime SQLite Hardening**:
+  - Added post-`rm -f` `ps -a` verification confirming timed-out containers are genuinely absent and tightened comma-separated `--link` alias parsing for deterministic cleanup (`src/platform/container/container-runner.ts`).
+  - Added strict validation for fully-backfilled `SQLITE_FCNTL_PERSIST_WAL` 0-byte WAL snapshots under Bun (`src/application/workspace-occupancy.ts`) while continuing to reject missing WAL files or uncheckpointed frames.
+- **Release & Docs Polish**:
+  - Unified GitHub Release title in `.github/workflows/release.yml` to bare tag format (`--title "${GITHUB_REF_NAME}"`) and cleaned up ADR 003 title wording.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
