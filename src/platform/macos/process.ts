@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { NativeProcessIdentity } from '../contracts/process.ts';
+import { runtimeJsExecEnv, runtimeJsExecPrefixArgs, type NativeProcessIdentity } from '../contracts/process.ts';
 import { privateDirectory, readPrivate, writeDurable } from './files.ts';
 
 interface BuildManifest { version: number; platform: string; architecture: string; source_sha256: string; executable_sha256: string }
@@ -22,8 +22,9 @@ export function supervisorExecutable(controlRoot: string, allowBuild = false): s
   if (!existsSync(executable)) {
     if (!allowBuild) throw new Error('Native supervisor is not installed');
     execFileSync(process.execPath, [
+      ...runtimeJsExecPrefixArgs(),
       fileURLToPath(new URL('../../../scripts/build-macos-supervisor.mjs', import.meta.url)), '--output', executable,
-    ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
+    ], { env: runtimeJsExecEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
   }
   privateDirectory(join(controlRoot, 'native'));
   const stat = lstatSync(executable);
@@ -119,7 +120,8 @@ export function procInspectorAddonPath(controlRoot: string, allowBuild = false):
     const stagedManifest = stagedBin + '.manifest.json';
     const buildScript = fileURLToPath(new URL('../../../scripts/build-macos-supervisor.mjs', import.meta.url));
     if (existsSync(buildScript)) {
-      execFileSync(process.execPath, [buildScript, '--inspector-output', stagedBin], {
+      execFileSync(process.execPath, [...runtimeJsExecPrefixArgs(), buildScript, '--inspector-output', stagedBin], {
+        env: runtimeJsExecEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 60000,
       });

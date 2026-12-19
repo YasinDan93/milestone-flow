@@ -160,7 +160,12 @@ export function openCompatSqlite(
     // Some read-only edge cases may ignore pragma setters; ignore safely.
   }
 
+  let isOpen = true;
+
   const adapter = {
+    get open(): boolean {
+      return isOpen;
+    },
     get inTransaction(): boolean {
       return txDepth > 0;
     },
@@ -181,6 +186,7 @@ export function openCompatSqlite(
       return makeTransaction(fn);
     },
     close() {
+      isOpen = false;
       raw.close();
       return adapter;
     },

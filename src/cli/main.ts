@@ -33,6 +33,11 @@ import { runInstallCommand, runInstallMcpCommand, runUninstallCommand } from "./
 import { isSupportedHost, type SupportedHost } from "./paths.ts";
 import { runPlanValidateCommand } from "./plan-validate.ts";
 import {
+  runInstallLauncherCliCommand,
+  runOpenCliCommand,
+  runServeCliProcess,
+} from "./serve.ts";
+import {
   DEFAULT_AGY_STATE_MAX_AGE_DAYS,
   DEFAULT_AUDIT_MAX_BYTES,
   MIN_AGY_STATE_MAX_AGE_DAYS,
@@ -72,6 +77,9 @@ const USAGE_TEXT = [
   "  revoke --workspace <W> --principal <P> [--apply]",
   "  review --workspace <W> --principal <P> [--card <C>] [--request-id <R>] (--pass [--check-image <repo@sha256:...>] [--check-runtime <docker|podman>] [--wsl-distro <D>] | --changes <text>) [--apply]",
   "  accept --workspace <W> --principal <P> [--challenge-id <id>] (--accept | --changes <text> --reopen <c1,c2>) [--apply]",
+  "  serve [--port <N>] [--data-dir <D>] [--workspace <W> ...] [--open]",
+  "  open [--data-dir <D>] [--endpoint <URL>] [--no-open]",
+  "  install-launcher [--app-dir <D>] [--bin <B>] [--data-dir <D>] [--apply]",
 ].join("\n") + "\n";
 
 function usageError(): MilestoneFlowCliResult {
@@ -449,6 +457,14 @@ export function runMilestoneFlowCli(
     });
   }
 
+  if (cmd === "install-launcher") {
+    return runInstallLauncherCliCommand({
+      args: rest,
+      env: input.env,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    });
+  }
+
   return usageError();
 }
 
@@ -522,6 +538,14 @@ export async function runMilestoneFlowCliAsync(
     });
   }
 
+  if (cmd === "open") {
+    return await runOpenCliCommand({
+      args: rest,
+      env: input.env,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    });
+  }
+
   return runMilestoneFlowCli(input);
 }
 
@@ -530,6 +554,11 @@ export async function runMilestoneFlowMainProcess(
 ): Promise<void> {
   if (argv[0] === "mcp") {
     runMilestoneFlowMcpBin(argv.slice(1));
+    return;
+  }
+
+  if (argv[0] === "serve") {
+    process.exitCode = await runServeCliProcess(argv.slice(1), process.env);
     return;
   }
 

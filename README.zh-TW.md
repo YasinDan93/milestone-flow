@@ -6,7 +6,7 @@
 
 它位於開發代理底層，提供可恢復的 SQLite 狀態機、雙帳本預算閘門與防竄改交付機制：
 
-- **純本機執行與權限邊界**：CLI 與本機 `stdio` MCP 服務無背景網路監聽、不上傳專案內容；絕不自動初始化或自動核准空白工作區；計畫核准與最終里程碑驗收始終保留給 Owner 於本機正式入口簽署。
+- **純本機執行與權限邊界**：零遙測、不上傳專案內容；CLI 與本機 `stdio` MCP 無網路監聽，按需啟動的獨立 Web UI 控制台（`milestone-flow serve`）僅繫結本機迴圈（`127.0.0.1`）並啟用依連接埠隔離的雙因子工作階段；絕不自動初始化或自動核准空白工作區；計畫核准與最終里程碑驗收始終保留給 Owner 於本機正式入口簽署。
 - **雙帳本預算閘門與副作用圍欄**：專案帳本（`budget_reservations`）與控制面帳本（`account_reservations`）成對預留，搭配持久化 outbox 與外部效應義務圍欄（離線復原階段 **0 次模型呼叫**）。
 - **防 TOCTOU SHA-256 與檔案權限綁定**：將已審查候選版本的檔案位元組與 POSIX 權限固化為 `candidate_digest`，若審查後出現任何變動，呈交檢核會立刻攔截並要求重新驗證（`candidate_reverification_required`）。
 - **與既有第三方外掛／掛鉤完整隔離共存**：採用獨立指令名稱（`milestone-flow`）、環境變數（`MILESTONE_FLOW_HOME`）、資料目錄（`~/.milestone-flow`）、Codex 標記區塊（`# >>> milestone-flow <ns> >>>`）與 AGY 掛鉤群組（`milestone-flow`），在同一宿主下互不干擾。
@@ -117,6 +117,28 @@ milestone-flow revoke --workspace /絕對路徑/專案目錄 --principal owner:l
 - **凍結快照與多平台隔離檢查**：`review --pass --apply` 於由記憶體凍結位元組物化的暫存唯讀快照中執行卡片與套件檢查（含純記憶體 POSIX 符號連結鏈驗證）。macOS 預設透過 **Seatbelt**（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行；Linux（Docker/Podman）、Windows（WSL2 Docker/Podman）或顯式啟用時的 macOS 則依 `plan.check_runtime.container_image` 或 `--check-image <repo>@sha256:...` 於加固無特權容器（UID `65534`、`--pull=never`、`--network=none`、`--read-only`、`.milestone-flow` tmpfs 遮蔽、`noexec` `/tmp`，單次容器檢查逾時上限夾緊為 300 秒）中執行。絕不退回無沙箱執行；未設定映像摘要的 Linux／Windows 審查維持 fail-closed 回傳 `check_isolation_unavailable`。
 - **不可變模式與跨庫對帳**：工作區模式登記於使用者級佔用庫（`~/.milestone-flow/control-occupancy/occupancy.sqlite`），與背景服務嚴格互斥；跨庫預算結算透過 `manual_settlement_journal` 持久化並可由 `mf_recover` 對帳復原。詳見 [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md)。
 
+### 5. 獨立本機多專案 Web UI 控制台（`serve` / `open` / `install-launcher`）
+
+跨 macOS、Linux、Windows 啟動零原生相依的本機迴圈控制台（基於內建 `node:http` 與內建 SQLite，無需額外執行期套件）：
+
+```sh
+# 1. 啟動獨立控制台（預設僅繫結 127.0.0.1:55556；加 --open 啟動後自動免貼上配對開啟）
+milestone-flow serve --workspace /絕對路徑/專案目錄 --open
+
+# 2. 隨時重新開啟 Web UI（免貼上自動配對，指令列參數不暴露配對碼）
+milestone-flow open
+
+# 3. 選用：安裝桌面啟動器（雙擊呼叫 `milestone-flow open`，須先啟動 `milestone-flow serve`；可用 `--app-dir` 指定自訂路徑；預設空跑預覽）
+milestone-flow install-launcher
+milestone-flow install-launcher --apply
+```
+
+獨立控制台核心特性：
+- **雙語介面與三態主題**：支援**跟隨系統 / 亮色 / 暗色**即時切換（保留未儲存草稿與配對輸入）及中英文切換。
+- **依連接埠雙因子持久工作階段與 HMAC 服務端身分驗證**：`HttpOnly; SameSite=Strict` Cookie 搭配依連接埠隔離的 `localStorage` `X-MF-Origin-Key` 標頭（防禦同機其他連接埠竊取 Cookie）、14 天滑動 / 30 天絕對效期、跨重啟嚴格 FIFO 32 工作階段上限、磁碟零明文密鑰、資料目錄獨佔單實例鎖（`console.lock`）、`milestone-flow open` 傳送憑證前零明文 HMAC-SHA256 服務端身分挑戰應答，以及零指令列參數喚起瀏覽器。
+- **全域與專案分層設定及常駐內審**：區分本機全域預設（總並行數、語言、宿主席位範本、外審 CLI 目錄、審查標籤、本機 CLI 診斷）與稀疏專案覆寫；宿主獨立唯讀內審常駐開啟；按需疊加跨家族外審 CLI（**Claude Code**、**Codex CLI**、**Grok CLI**、**Antigravity** 或通用沙箱 CLI）並支援 0 token 本機模型自動發現；手動模式工作區嚴格隔離並拒接（`MANUAL_PROJECT_NOT_MANAGEABLE`）。
+- **資料目錄優先順序**：`--data-dir` > `MILESTONE_FLOW_STANDALONE_DIR` > `$MILESTONE_FLOW_HOME/standalone`（預設 `~/.milestone-flow/standalone`）。
+
 ---
 
 ## 日常維運：`doctor`、`trim`、`uninstall` 與資料位置
@@ -127,6 +149,7 @@ milestone-flow revoke --workspace /絕對路徑/專案目錄 --principal owner:l
 - `config/mcp.json` — 本機 stdio MCP 工作區綁定設定
 - `logs/<host>-mf-<hash>.jsonl` — 僅記錄中繼資料的稽核日誌（嚴禁記錄提示詞、指令或輸出原文）
 - `state/agy-mf-<hash>/` — AGY 各工作階段指紋與游標狀態
+- `standalone/` — 獨立控制台狀態、獨佔 `console.lock`、控制 SQLite 與 `0600` 驗證／工作階段檔（可透過 `MILESTONE_FLOW_STANDALONE_DIR` 或 `--data-dir` 覆寫）
 
 ```sh
 # 嚴格唯讀健康檢查（零寫入、零自動開通；檢查已裝掛鉤，無掛鉤時回退檢查 mcp.json，混合安裝可顯式傳 --host mcp）
@@ -151,7 +174,7 @@ milestone-flow uninstall --host claude-code --workspace /絕對路徑/專案目�
 - **Windows 不支援掛鉤與 WSL2 Docker 權限前提**：Windows 掛鉤安裝會直接拒絕並回傳 `hooks_unsupported_on_windows`，請改用 `milestone-flow install --host mcp` 與 `milestone-flow doctor --host mcp --workspace <目錄>`。Windows 上的手動模式容器審查透過 WSL2 Docker／Podman 橋接（可選 `--wsl-distro`）執行，請確保預設 WSL2 使用者具備容器守護程序套接字存取權限（例如加入 `docker` 群組）；實體 Windows 11 + WSL2 Docker 端對端審查（純 Node 與編譯 `windows-x64.exe` 單檔，落庫 `isolation_mode: "wsl2_docker"`）已完成實機驗證。
 - **AGY 掛鉤設定位於工作區內**：AGY 讀取 `<工作區>/.agents/hooks.json`，位於模型可寫目錄內。
 - **無沙箱宿主風險**：在未啟用容器或沙箱隔離的宿主中，模型仍可能直接改動工作區檔案（`mf_get_presentation` 會於驗收前透過防 TOCTOU 摘要檢核攔截漂移）。
-- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`）、三端薄掛鉤、手動模式人工審查／驗收、漸進式架構設計範本、本機 `stdio` MCP 服務與容器隔離模組。
+- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`/`serve`/`open`/`install-launcher`）、獨立本機多專案 Web UI 控制台、三端薄掛鉤、手動模式人工審查／驗收、跨平台多 CLI 審查方言、漸進式架構設計範本、本機 `stdio` MCP 服務與容器隔離模組。
 - **手動模式檢查隔離平台範圍**：`milestone-flow review --pass --apply` 於 macOS 預設透過 Seatbelt（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行；於 Linux（Docker/Podman）與 Windows（WSL2 Docker/Podman）要求顯式指定本機已預先拉取之 `@sha256:` 固定摘要映像（`plan.check_runtime.container_image` 或 `--check-image`，強制 `--pull=never`），未設定時 fail-closed 回傳 `check_isolation_unavailable`。Linux Docker 與實體 Windows 11 + WSL2 Docker 均已完成真實容器端對端驗證。
 - **macOS 未公證測試版**：早期測試版二進位檔未經 Apple Developer ID 簽章與公證；執行前請核對 `SHA256SUMS`，建議自原始碼本機建置或僅對已驗證目錄執行 `xattr -dr com.apple.quarantine <目錄>`，請勿關閉 SIP 或全域 Gatekeeper。
 

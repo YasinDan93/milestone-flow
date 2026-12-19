@@ -2,6 +2,28 @@
 
 All notable changes to **Milestone Flow** are documented in this file.
 
+## [0.3.0] - 2026-12-19
+
+### Added
+- **Standalone Local Multi-Project Web UI Console (`milestone-flow serve`, `open`, `install-launcher`)**:
+  - Cross-OS, zero-native loopback HTTP console built on Node.js `node:http` and built-in SQLite (`node:sqlite` / `bun:sqlite`), running cleanly on macOS, Linux, Windows, and 5-target compiled single-file binaries.
+  - Built-in bilingual Web UI (`zh-CN` / `en`) featuring a 3-mode **System / Light / Dark** theme switcher that preserves unsaved settings drafts and pairing inputs across theme changes.
+  - **Port-bound two-factor persistent browser sessions, single-instance lock & HMAC server proof**: `HttpOnly; SameSite=Strict` cookie paired with a port-isolated `localStorage` `X-MF-Origin-Key` header (defending against cross-port localhost cookie hijacking), 14-day sliding / 30-day absolute expiry, strict FIFO 32-session cap preserved across restarts and legacy file upgrades, zero plaintext tokens/keys/CSRF secrets on disk, fail-closed persistence checks, exclusive per-data-directory `console.lock` single-instance enforcement, zero-secret HMAC-SHA256 server identity challenge-response before `milestone-flow open` sends credentials, immediate invalidation on control credential rotation, and zero-argv browser launch (macOS `osascript -` stdin; Linux/Windows `0600` local HTML redirect trampoline).
+  - Cross-OS desktop launcher installer (`milestone-flow install-launcher [--apply]`) generating a macOS `.app` bundle, Linux XDG `.desktop` entry, or Windows UTF-8 (`chcp 65001`) `.cmd` launcher honoring `$MILESTONE_FLOW_HOME`, with dry-run preview by default, symlink refusal, and safe argument escaping.
+- **Global vs. Project Settings Split, Always-On Internal Review & Project Management**:
+  - Separated machine-wide defaults (global concurrency, UI locale, host role seat templates, external reviewer CLI catalog, review tags, local CLI diagnostics) from sparse per-project overrides, with UI project add, drag-to-reorder, non-destructive remove (never deleting workspace files), host configuration proposals, and automatic 7-day acceptance presentation renewal.
+  - Always-on host independent read-only internal review (`internal_review_seat` permanently enabled across UI, config normalization, plan approval, and execution, with backwards-compatible normalization of legacy `enabled: false` fields).
+  - Full external reviewer pool routing (`seat_id`, adapter, model, reasoning effort, purpose, `round_robin` / `priority` / `tag_priority` policies) frozen into plans and preserved across execution, recovery, and reverification.
+- **Cross-OS Multi-CLI Reviewer Dialects & Zero-Token Model Discovery**:
+  - Built-in isolated read-only reviewer dialects for **Claude Code**, **Codex CLI**, **Grok CLI**, and **Antigravity (AGY)** plus declarative `generic_sandboxed` third-party CLI support.
+  - Zero-token local CLI model and reasoning-effort discovery integrated with local adapter probing.
+
+### Improved
+- **Review Evidence, Path Hardening & Circuit Breakers**:
+  - Fail-closed rejection of all C0 control bytes and DEL (allowing only TAB, LF, CR) in review evidence checks and byte-exact CRLF/LF unified diff reconstruction for large/deleted files.
+  - Hardened reviewer isolation against hardlinks (`nlink > 1`), case-insensitive/inode `denied_read_paths` bypasses, and APFS/Unicode homoglyph path bypasses on `.agents` / `.gemini`.
+  - Upgraded runtime violation revocations to adapter-family circuit breakers (blocking carry-over across minor CLI upgrades until re-qualified).
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

@@ -69,6 +69,33 @@ export interface AdapterEnvironmentProbe {
   notes: string[];
 }
 
+export type ReasoningEffort =
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra'
+  | 'persistent';
+
+export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = Object.freeze([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+]);
+
+export function isValidReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === 'string' && (VALID_REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
 export interface WorkerLaunchRequest {
   attempt_id: string;
   run_id: string;
@@ -76,7 +103,7 @@ export interface WorkerLaunchRequest {
   workspace_dir: string;
   mode: 'readOnly' | 'workspaceWrite';
   model: string;
-  reasoning_effort?: 'low' | 'medium' | 'high' | null;
+  reasoning_effort?: ReasoningEffort | null;
   prompt: string;
   timeout_seconds: number;
   max_output_bytes?: number;
@@ -136,8 +163,12 @@ export interface ReviewPacket {
   workspace_dir: string;
   prompt: string;
   changed_files: string[];
+  /** Optional relative paths explicitly deleted by this candidate (verified absent in workspace_dir). */
+  deleted_files?: string[];
+  /** Optional host-computed unified diffs keyed by relative path (used for deleted files and large >48 KiB modified files). */
+  file_diffs?: Readonly<Record<string, string>>;
   model?: string | null;
-  reasoning_effort?: 'low' | 'medium' | 'high' | null;
+  reasoning_effort?: ReasoningEffort | null;
   timeout_seconds: number;
   /** Optional absolute paths that the reviewer MUST NOT read directly (e.g., mutable formal workspace root). */
   denied_read_paths?: readonly string[];
@@ -151,15 +182,29 @@ export interface ReviewIsolationEvidence {
   executable?: string | null;
   context_id?: string | null;
   read_deny_sandbox_applied?: boolean;
+  read_deny_mechanism?: string;
 }
+
+export interface ReviewFindingLocalization {
+  title: string;
+  detail: string;
+}
+
+export interface ReviewVerdictLocaleEntry {
+  summary: string;
+  findings: ReviewFindingLocalization[];
+}
+
+export type ReviewVerdictLocalizedMap = Partial<Record<'zh-CN', ReviewVerdictLocaleEntry>>;
 
 export interface ReviewVerdict {
   review_id: string;
   adapter_id: string;
-  outcome: 'pass' | 'changes_required' | 'unavailable' | 'timed_out' | 'invalid_output';
+  outcome: 'pass' | 'changes_required' | 'insufficient_evidence' | 'unavailable' | 'timed_out' | 'invalid_output';
   fault_classification: 'none' | 'execution_fault' | 'design_fault' | 'environment_fault';
   summary: string;
   findings: ReviewFinding[];
+  localized?: ReviewVerdictLocalizedMap | null;
   raw_output_excerpt: string;
   usage: ObservedUsage | null;
   duration_ms: number;
@@ -312,8 +357,8 @@ export function validateWorkerLaunchRequest(request: WorkerLaunchRequest): Worke
   }
   if (typeof request.model !== 'string' || !request.model.trim()) invalid('model is required.');
   if (request.reasoning_effort !== undefined && request.reasoning_effort !== null
-    && !['low', 'medium', 'high'].includes(request.reasoning_effort)) {
-    invalid('reasoning_effort must be low, medium, high, or null.');
+    && !isValidReasoningEffort(request.reasoning_effort)) {
+    invalid(`reasoning_effort must be one of ${VALID_REASONING_EFFORTS.join(', ')}, or null.`);
   }
   if (typeof request.prompt !== 'string' || !request.prompt.trim()) invalid('prompt is required.');
   if (!Number.isSafeInteger(request.timeout_seconds) || request.timeout_seconds < 1 || request.timeout_seconds > 14400) {

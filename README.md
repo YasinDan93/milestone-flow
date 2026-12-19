@@ -6,7 +6,7 @@
 
 It provides the deterministic state machine and verification layer underneath your coding assistant:
 
-- **Local-only execution & authority boundary**: Runs strictly on your machine with zero telemetry and zero background network listeners in the CLI/MCP server. Blank workspaces are never auto-initialized or auto-approved; plan approval and final milestone acceptance remain Owner-only actions outside AI/MCP tools.
+- **Local-only execution & authority boundary**: Runs strictly on your machine with zero telemetry. CLI and `stdio` MCP run with zero network listeners, while the opt-in standalone Web UI console (`milestone-flow serve`) binds strictly to loopback (`127.0.0.1`) with port-bound two-factor browser sessions. Blank workspaces are never auto-initialized or auto-approved; plan approval and final milestone acceptance remain Owner-only actions outside AI/MCP tools.
 - **Dual-DB budget gate & side-effect fences**: Paired reservations across project (`budget_reservations`) and control (`account_reservations`) SQLite ledgers, plus durable outbox and external-effect obligation fences (`0` model calls on recovery).
 - **Anti-TOCTOU SHA-256 + mode candidate binding**: Freezes reviewed file bytes and POSIX modes into a canonical `candidate_digest` and flags `candidate_reverification_required` on any post-review drift.
 - **Independent coexistence**: Uses its own command (`milestone-flow`), env var (`MILESTONE_FLOW_HOME`), data root (`~/.milestone-flow`), Codex markers (`# >>> milestone-flow <ns> >>>`), and AGY hook group (`milestone-flow`), coexisting cleanly alongside existing third-party hooks and plugins on the same host.
@@ -117,6 +117,28 @@ Manual mode guarantees:
 - **Frozen-snapshot check isolation**: `review --pass --apply` executes card and package checks against an ephemeral read-only snapshot materialized from in-memory frozen bytes (with pure in-memory POSIX symlink validation). On macOS, checks default to **Seatbelt** (`/usr/bin/sandbox-exec`, `network_policy: "none"`). On Linux (Docker/Podman), Windows (WSL2 Docker/Podman), or macOS when opted in, checks execute inside a hardened rootless (`65534:65534`) container configured via `plan.check_runtime.container_image` or `--check-image <repo>@sha256:...` (`--pull=never`, `--network=none`, `--read-only`, `.milestone-flow` tmpfs mask, `noexec` `/tmp`, container check timeout clamped to at most 300s). No unsandboxed fallback is ever used; unconfigured Linux/Windows runs fail closed with `check_isolation_unavailable`.
 - **Immutable mode & cross-store accounting**: Manual workspaces are tracked in a per-user occupancy store (`~/.milestone-flow/control-occupancy/occupancy.sqlite`), cannot be mixed with background-service workspaces, and reconcile dual-DB budget settlements durably via `manual_settlement_journal`. See [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md).
 
+### 5. Standalone Local Multi-Project Web UI Console (`serve`, `open`, `install-launcher`)
+
+Start the zero-native, loopback-only Web UI console across macOS, Linux, or Windows (uses built-in `node:http` and built-in SQLite; no extra runtime dependencies):
+
+```sh
+# 1. Start the standalone console on loopback (default 127.0.0.1:55556; pass --open to launch immediately)
+milestone-flow serve --workspace /abs/path/to/repo --open
+
+# 2. Open the Web UI later with automatic zero-paste, zero-argv pairing
+milestone-flow open
+
+# 3. Optional: install a desktop launcher (invokes `milestone-flow open`, expects `milestone-flow serve` to be running; pass `--app-dir` to customize target path; dry-run by default)
+milestone-flow install-launcher
+milestone-flow install-launcher --apply
+```
+
+Standalone console highlights:
+- **Bilingual UI & 3-mode theme**: Instant **System / Light / Dark** theme toggle (preserving unsaved drafts and pairing input) plus English / Simplified Chinese switching.
+- **Port-bound two-factor persistent sessions & HMAC server proof**: `HttpOnly; SameSite=Strict` cookie paired with a port-isolated `localStorage` `X-MF-Origin-Key` header (defending against cross-port localhost cookie hijacking), 14-day sliding / 30-day absolute expiry, strict FIFO 32-session cap, zero plaintext secrets on disk, single-instance data-directory locking (`console.lock`), zero-secret HMAC-SHA256 server identity verification before `milestone-flow open` sends credentials, and zero-argv browser launch.
+- **Global vs. project settings & always-on internal review**: Manage machine-wide defaults, host role templates, always-on host independent read-only internal review, optional cross-family external reviewer CLI seats (**Claude Code**, **Codex CLI**, **Grok CLI**, **Antigravity**, or generic sandboxed CLIs) with zero-token local model discovery, and sparse per-project overrides. Manual-mode workspaces remain isolated and are strictly refused (`MANUAL_PROJECT_NOT_MANAGEABLE`).
+- **Data directory precedence**: `--data-dir` > `MILESTONE_FLOW_STANDALONE_DIR` > `$MILESTONE_FLOW_HOME/standalone` (default `~/.milestone-flow/standalone`).
+
 ---
 
 ## Operations: `doctor`, `trim`, `uninstall`, and Data Locations
@@ -127,6 +149,7 @@ All Milestone Flow CLI state lives outside your workspace under `$MILESTONE_FLOW
 - `config/mcp.json` — local stdio MCP workspace bindings
 - `logs/<host>-mf-<hash>.jsonl` — metadata-only audit logs (zero prompts, zero commands, zero tool output)
 - `state/agy-mf-<hash>/` — AGY per-conversation fingerprint & cursor files
+- `standalone/` — standalone console state, exclusive `console.lock`, control SQLite, and `0600` auth/session files (overridable via `MILESTONE_FLOW_STANDALONE_DIR` or `--data-dir`)
 
 ```sh
 # Strictly read-only health check (zero writes, zero auto-provisioning; inspects hooks, or mcp.json when no hooks are installed)
@@ -151,7 +174,7 @@ milestone-flow uninstall --host claude-code --workspace /abs/path/to/repo --appl
 - **Windows hooks unsupported & WSL2 Docker prerequisite**: Hook installation exits with `hooks_unsupported_on_windows`; use `milestone-flow install --host mcp` and `milestone-flow doctor --host mcp --workspace <dir>` on Windows. Containerized manual review on Windows runs through the WSL2 Docker/Podman bridge (`--wsl-distro` optional) and requires your default WSL2 user to have access to the container daemon socket (for example, via the `docker` group); end-to-end Windows 11 + WSL2 Docker execution (both Node.js and compiled `windows-x64.exe`, recording `isolation_mode: "wsl2_docker"`) is live-verified.
 - **AGY workspace `hooks.json` location**: AGY reads `<workspace>/.agents/hooks.json` inside the workspace directory, where an unsandboxed model could theoretically edit it.
 - **Unsandboxed hosts**: Without container/sandbox isolation, a coding agent with shell access could still modify workspace files directly (which `mf_get_presentation` detects via anti-TOCTOU digest checks).
-- **Public package & single-file binary scope**: Both this public repository and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`), three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, progressive Design Architect templates, and container isolation primitives.
+- **Public package & single-file binary scope**: Both this public repository and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`, `serve`, `open`, `install-launcher`), standalone local multi-project Web UI console, three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, cross-OS multi-CLI reviewer dialects, progressive Design Architect templates, and container isolation primitives.
 - **Manual-mode check isolation platform coverage**: On macOS, `milestone-flow review --pass --apply` defaults to Seatbelt (`/usr/bin/sandbox-exec`, `network_policy: "none"`). On Linux (Docker/Podman) and Windows (WSL2 Docker/Podman), container check isolation requires an explicitly pinned `@sha256:` image (`plan.check_runtime.container_image` or `--check-image`, pre-pulled locally because `--pull=never` is enforced) and fails closed with `check_isolation_unavailable` when unconfigured. Both Linux Docker and physical Windows 11 + WSL2 Docker manual review flows are live-verified end-to-end.
 - **macOS unsigned beta builds**: Early beta binaries are not Apple Developer ID signed or notarized. Verify `SHA256SUMS` before running; build locally from source (`bun src/release/build.ts --out <dir> --targets host`) or clear quarantine only on the verified directory (`xattr -dr com.apple.quarantine <dir>`). Never disable SIP or global Gatekeeper.
 

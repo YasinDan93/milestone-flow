@@ -1,9 +1,9 @@
 {
   "name": "milestone-flow",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Local-first high-reliability AI-native SDLC execution runtime, host hooks, and stdio MCP server",
+  "description": "Local-first high-reliability AI-native SDLC execution runtime, standalone Web UI console, host hooks, and stdio MCP server",
   "bin": {
     "milestone-flow": "src/cli/main.ts"
   },
@@ -14,7 +14,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test test/conformance test/acceptance",
-    "test:node": "node --test test/conformance/cli-qualification-core.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-stdio-mcp-server.test.mjs test/acceptance/m2-mcp-formal-wiring.test.mjs test/acceptance/m2-unified-cli-ops.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs",
+    "test:node": "node --test test/conformance/cli-qualification-core.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-stdio-mcp-server.test.mjs test/acceptance/m2-mcp-formal-wiring.test.mjs test/acceptance/m2-unified-cli-ops.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs test/acceptance/m2-standalone-console.test.mjs",
     "build": "bun src/release/build.ts --out-tmp --targets host",
     "leak-scan": "node src/release/export.ts --verify",
     "verify:export": "node src/release/export.ts --verify"

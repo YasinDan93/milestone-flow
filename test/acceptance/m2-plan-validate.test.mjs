@@ -606,3 +606,81 @@ test('PLAN-VAL-08: benign ordinary prose and identifiers containing short marker
     sb.cleanup();
   }
 });
+
+test('PLAN-VAL-09: atomic bilingual plans reject partial translations and accept complete en + zh-CN plans', () => {
+  const sb = setupSandbox();
+  try {
+    const partialPath = sb.writePlan(
+      'bilingual-partial.json',
+      validPlanBase({
+        design_content_languages: ['en', 'zh-CN'],
+        localized: { 'zh-CN': { title: '测试里程碑' } },
+        packages: [{ package_id: 'pkg-core', title: 'Core Package', localized: { 'zh-CN': { title: '核心包' } } }],
+        cards: [
+          {
+            card_id: 'card-1',
+            package_id: 'pkg-core',
+            title: 'Card 1',
+            allowed_paths: ['src/a.ts'],
+            initial_prompt: 'Implement A',
+            model: 'offline-fixture',
+            checks: [{ id: 'chk-1', executable: '/usr/bin/true', argv: [], timeout_seconds: 5 }],
+            localized: { 'zh-CN': { title: '卡一', initial_prompt: '实现 A' } },
+          },
+          {
+            card_id: 'card-2',
+            package_id: 'pkg-core',
+            title: 'Card 2',
+            allowed_paths: ['src/b.ts'],
+            initial_prompt: 'Implement B',
+            model: 'offline-fixture',
+            checks: [{ id: 'chk-2', executable: '/usr/bin/true', argv: [], timeout_seconds: 5 }],
+          },
+        ],
+      }),
+    );
+    const rPartial = runMilestoneFlowCli({ argv: ['plan', 'validate', '--plan', partialPath], env: sb.env });
+    assert.equal(rPartial.exitCode, 2, 'Partial bilingual plan MUST fail validation');
+    const partialBody = JSON.parse(rPartial.stdout);
+    assert.equal(partialBody.valid, false);
+    assert.ok(partialBody.errors.some((e) => String(e.message).includes('bilingual_incomplete')));
+
+    const completePath = sb.writePlan(
+      'bilingual-complete.json',
+      validPlanBase({
+        design_content_languages: ['en', 'zh-CN'],
+        localized: { 'zh-CN': { title: '测试里程碑' } },
+        packages: [{ package_id: 'pkg-core', title: 'Core Package', localized: { 'zh-CN': { title: '核心包' } } }],
+        cards: [
+          {
+            card_id: 'card-1',
+            package_id: 'pkg-core',
+            title: 'Card 1',
+            allowed_paths: ['src/a.ts'],
+            initial_prompt: 'Implement A',
+            model: 'offline-fixture',
+            checks: [{ id: 'chk-1', executable: '/usr/bin/true', argv: [], timeout_seconds: 5 }],
+            localized: { 'zh-CN': { title: '卡一', initial_prompt: '实现 A' } },
+          },
+          {
+            card_id: 'card-2',
+            package_id: 'pkg-core',
+            title: 'Card 2',
+            allowed_paths: ['src/b.ts'],
+            initial_prompt: 'Implement B',
+            model: 'offline-fixture',
+            checks: [{ id: 'chk-2', executable: '/usr/bin/true', argv: [], timeout_seconds: 5 }],
+            localized: { 'zh-CN': { title: '卡二', initial_prompt: '实现 B' } },
+          },
+        ],
+      }),
+    );
+    const rComplete = runMilestoneFlowCli({ argv: ['plan', 'validate', '--plan', completePath], env: sb.env });
+    assert.equal(rComplete.exitCode, 0, `Complete atomic bilingual plan must pass: ${rComplete.stdout}`);
+    const completeBody = JSON.parse(rComplete.stdout);
+    assert.equal(completeBody.valid, true);
+    assert.deepEqual(completeBody.errors, []);
+  } finally {
+    sb.cleanup();
+  }
+});

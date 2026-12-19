@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import type {
-  AdapterEnvironmentProbe,
-  AdapterReadinessEvaluation,
+import {
+  isValidReasoningEffort,
+  VALID_REASONING_EFFORTS,
+  type AdapterEnvironmentProbe,
+  type AdapterReadinessEvaluation,
+  type ReasoningEffort,
 } from '../domain/execution/adapters.ts';
 import { canonicalDigest } from '../protocol/canonical-json.ts';
 import { ProtocolError } from '../protocol/errors.ts';
@@ -16,14 +19,141 @@ import { reconcileOrphanedBudgetHolds } from './recovery-holds.ts';
 import { isPinnedImageRef } from '../platform/container/container-runner.ts';
 import { validateCheckNetworkPolicy, type CheckCommandSpec, type VerificationPolicy } from './verification-policy.ts';
 
+export type PlanContentLocale = 'en' | 'zh-CN';
+
+export interface LocalizedTitleEntry {
+  title: string;
+}
+
+export interface LocalizedCardEntry {
+  title: string;
+  initial_prompt: string;
+  review_prompt?: string;
+}
+
+export interface BilingualCompletenessReport {
+  required_languages: PlanContentLocale[];
+  complete_languages: PlanContentLocale[];
+  atomic_complete: boolean;
+  missing_fields: string[];
+}
+
 export interface ManualCheckRuntimeSpec {
   readonly container_image: string;
   readonly runtime?: 'docker' | 'podman';
 }
 
+export type RoleSeatReasoningEffort = ReasoningEffort;
+
+export interface FrozenRoleSeatSpec {
+  adapter_id: string;
+  model_id: string | null;
+  reasoning_effort: RoleSeatReasoningEffort | null;
+  enabled?: boolean;
+}
+
+export interface FrozenRoleSeatRouting {
+  primary_host: 'codex' | 'claude' | 'agy';
+  implementation?: FrozenRoleSeatSpec;
+  repair?: FrozenRoleSeatSpec;
+  complex_repair?: FrozenRoleSeatSpec;
+  internal_review?: FrozenRoleSeatSpec;
+}
+
+export interface FrozenExternalReviewerSeat {
+  seat_id: string;
+  adapter_id: string;
+  model_id: string | null;
+  reasoning_effort: ReasoningEffort | null;
+  priority: number;
+  purposes: string[];
+  tags: string[];
+}
+
+export interface FrozenExternalReviewerRouting {
+  strategy: 'priority' | 'round_robin';
+  round_robin_offset: number;
+  seats: FrozenExternalReviewerSeat[];
+  tag_priorities?: Record<string, number>;
+}
+
+/** Deterministic, crash-recovery-safe external review seat selector for a given card and purpose.
+ * Respects seat `purposes` (e.g., `plan_review`-only seats are never picked for `card_review`),
+ * `round_robin` rotation across cards & runs, and `priority` (tag priority -> seat priority -> seat_id). */
+export function selectExternalReviewSeatForCard(input: {
+  routing?: FrozenExternalReviewerRouting | null;
+  card?: { card_id?: string; review_tags?: readonly string[] } | null;
+  card_index: number;
+  purpose?: string;
+}): FrozenExternalReviewerSeat | null {
+  const routing = input.routing;
+  if (!routing || !Array.isArray(routing.seats) || routing.seats.length === 0) return null;
+  const targetPurpose = input.purpose ?? 'card_review';
+  const eligible = routing.seats
+    .filter((s) => !Array.isArray(s.purposes) || s.purposes.length === 0 || s.purposes.includes(targetPurpose))
+    .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100) || a.seat_id.localeCompare(b.seat_id));
+  if (eligible.length === 0) return null;
+
+  if (routing.strategy === 'round_robin') {
+    const offset = Number.isFinite(routing.round_robin_offset) ? Math.trunc(routing.round_robin_offset) : 0;
+    const cardIdx = Number.isFinite(input.card_index) ? Math.max(0, Math.trunc(input.card_index)) : 0;
+    const idx = ((offset + cardIdx) % eligible.length + eligible.length) % eligible.length;
+    return eligible[idx]!;
+  }
+
+  // `priority` strategy: if card carries review_tags, prefer seats matching the highest-priority tag.
+  const cardTags = Array.isArray(input.card?.review_tags)
+    ? input.card!.review_tags.map((t) => String(t).trim()).filter(Boolean)
+    : [];
+  if (cardTags.length > 0) {
+    const tagPrios = routing.tag_priorities ?? {};
+    let bestSeat: FrozenExternalReviewerSeat | null = null;
+    let bestTagPrio = Infinity;
+    for (const seat of eligible) {
+      const seatTags = Array.isArray(seat.tags) ? seat.tags : [];
+      let seatBest = Infinity;
+      for (const ct of cardTags) {
+        if (seatTags.includes(ct)) {
+          const p = typeof tagPrios[ct] === 'number' && Number.isFinite(tagPrios[ct]) ? tagPrios[ct]! : 500;
+          if (p < seatBest) seatBest = p;
+        }
+      }
+      if (seatBest < bestTagPrio) {
+        bestTagPrio = seatBest;
+        bestSeat = seat;
+      }
+    }
+    if (bestSeat) return bestSeat;
+  }
+
+  return eligible[0]!;
+}
+
+/** Normalize UI/Settings adapter aliases to the canonical execution AdapterDirectory IDs. */
+export function canonicalizeExecutionAdapterId(raw: string): string {
+  const clean = raw.trim();
+  if (clean === 'agy-reviewer') return 'agy-cli-reviewer';
+  return clean;
+}
+
+/** Resolve the host-matched internal reviewer adapter ID when Settings uses `host-self` or an alias. */
+export function resolveHostInternalReviewerAdapterId(
+  adapterId: string,
+  primaryHost: 'codex' | 'claude' | 'agy',
+): string {
+  const clean = adapterId.trim();
+  if (clean === 'host-self') {
+    if (primaryHost === 'claude') return 'claude-cli-reviewer';
+    if (primaryHost === 'agy') return 'agy-cli-reviewer';
+    return 'codex-cli-reviewer';
+  }
+  return canonicalizeExecutionAdapterId(clean);
+}
+
 export interface AutonomousPackageSpec {
   package_id: string;
   title?: string;
+  localized?: Partial<Record<PlanContentLocale, LocalizedTitleEntry>>;
   integration_checks?: CheckCommandSpec[];
 }
 
@@ -32,6 +162,7 @@ export interface AutonomousCardSpec {
   step_id?: string;
   package_id: string;
   title?: string;
+  localized?: Partial<Record<PlanContentLocale, LocalizedCardEntry>>;
   mode?: 'read' | 'write';
   allowed_paths: string[];
   extra_readonly_paths?: string[];
@@ -40,6 +171,7 @@ export interface AutonomousCardSpec {
   model: string;
   checks: CheckCommandSpec[];
   verification_policy?: Partial<VerificationPolicy>;
+  review_tags?: string[];
   review_prompt?: string;
   review_timeout_seconds?: number;
   max_repair_rounds?: number;
@@ -51,6 +183,8 @@ export interface AutonomousCardSpec {
 export interface AutonomousPlanSpec {
   milestone_id: string;
   title?: string;
+  design_content_languages?: PlanContentLocale[];
+  localized?: Partial<Record<PlanContentLocale, LocalizedTitleEntry>>;
   packages: AutonomousPackageSpec[];
   cards: AutonomousCardSpec[];
   worker_adapter_id?: string;
@@ -61,12 +195,16 @@ export interface AutonomousPlanSpec {
   budget_limit_units?: number;
   overhead_budget_limit_units?: number;
   check_runtime?: ManualCheckRuntimeSpec;
+  role_seat_routing?: FrozenRoleSeatRouting;
+  external_review_routing?: FrozenExternalReviewerRouting;
 }
 
 export interface StoredAutonomousPlanBody {
   kind: 'autonomous_delivery_plan_v1';
   milestone_id: string;
   title: string;
+  design_content_languages?: PlanContentLocale[];
+  localized?: Partial<Record<PlanContentLocale, LocalizedTitleEntry>>;
   plan_digest: string;
   packages: string[];
   package_specs: AutonomousPackageSpec[];
@@ -74,6 +212,8 @@ export interface StoredAutonomousPlanBody {
   worker_adapter_id: string;
   internal_reviewer_adapter_id: string | null;
   external_reviewer_adapter_id: string | null;
+  role_seat_routing?: FrozenRoleSeatRouting;
+  external_review_routing?: FrozenExternalReviewerRouting;
   account_group_id: string;
   resource_scope_id: string;
   budget_limit_units: number | null;
@@ -228,6 +368,198 @@ export function insertProjectDomainEventInTx(
   return eventId;
 }
 
+const SUPPORTED_PLAN_LOCALES = new Set<PlanContentLocale>(['en', 'zh-CN']);
+
+function isSupportedPlanLocale(val: unknown): val is PlanContentLocale {
+  return typeof val === 'string' && SUPPORTED_PLAN_LOCALES.has(val as PlanContentLocale);
+}
+
+function isNonEmptyString(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function normalizeLocalizedTitleMap(
+  raw: unknown,
+  ownerLabel: string,
+  discoveredLocales: Set<PlanContentLocale>,
+): Partial<Record<PlanContentLocale, LocalizedTitleEntry>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized must be an object keyed by locale ("en", "zh-CN").`);
+  }
+  const out: Partial<Record<PlanContentLocale, LocalizedTitleEntry>> = {};
+  for (const [loc, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSupportedPlanLocale(loc)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized contains unsupported locale "${loc}".`);
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"] must be an object with non-empty "title".`);
+    }
+    const rec = entry as Record<string, unknown>;
+    if (!isNonEmptyString(rec.title)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"].title must be a non-empty string.`);
+    }
+    discoveredLocales.add(loc);
+    out[loc] = { title: rec.title.trim() };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeLocalizedCardMap(
+  raw: unknown,
+  ownerLabel: string,
+  hasReviewPrompt: boolean,
+  discoveredLocales: Set<PlanContentLocale>,
+): Partial<Record<PlanContentLocale, LocalizedCardEntry>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized must be an object keyed by locale ("en", "zh-CN").`);
+  }
+  const out: Partial<Record<PlanContentLocale, LocalizedCardEntry>> = {};
+  for (const [loc, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isSupportedPlanLocale(loc)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized contains unsupported locale "${loc}".`);
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"] must be an object.`);
+    }
+    const rec = entry as Record<string, unknown>;
+    if (!isNonEmptyString(rec.title)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"].title must be a non-empty string.`);
+    }
+    if (!isNonEmptyString(rec.initial_prompt)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"].initial_prompt must be a non-empty string.`);
+    }
+    if (rec.review_prompt !== undefined && rec.review_prompt !== null && !isNonEmptyString(rec.review_prompt)) {
+      throw new ProtocolError('INVALID_ARGUMENT', `${ownerLabel}.localized["${loc}"].review_prompt must be a non-empty string when provided.`);
+    }
+    if (hasReviewPrompt && !isNonEmptyString(rec.review_prompt)) {
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        `${ownerLabel}.localized["${loc}"].review_prompt is required atomically because the card defines review_prompt.`,
+      );
+    }
+    discoveredLocales.add(loc);
+    out[loc] = {
+      title: rec.title.trim(),
+      initial_prompt: rec.initial_prompt.trim(),
+      ...(isNonEmptyString(rec.review_prompt) ? { review_prompt: rec.review_prompt.trim() } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Pure atomic bilingual completeness evaluator for an autonomous delivery plan.
+ * A language is complete ONLY when English baseline AND every milestone, package, and card field
+ * (title, initial_prompt, and review_prompt when present) are non-empty for that language. */
+export function evaluatePlanBilingualCompleteness(
+  plan: {
+    milestone_id?: string;
+    title?: string;
+    design_content_languages?: readonly string[];
+    localized?: Partial<Record<string, { title?: unknown }>>;
+    package_specs?: ReadonlyArray<{ package_id?: string; title?: unknown; localized?: Partial<Record<string, { title?: unknown }>> }>;
+    packages?: ReadonlyArray<string | { package_id?: string; title?: unknown; localized?: Partial<Record<string, { title?: unknown }>> }>;
+    cards?: ReadonlyArray<{
+      card_id?: string;
+      title?: unknown;
+      initial_prompt?: unknown;
+      review_prompt?: unknown;
+      localized?: Partial<Record<string, { title?: unknown; initial_prompt?: unknown; review_prompt?: unknown }>>;
+    }>;
+  },
+  explicitRequiredLanguages?: readonly PlanContentLocale[],
+): BilingualCompletenessReport {
+  const requiredSet = new Set<PlanContentLocale>(['en']);
+  for (const loc of explicitRequiredLanguages ?? []) {
+    if (isSupportedPlanLocale(loc)) requiredSet.add(loc);
+  }
+  for (const loc of plan.design_content_languages ?? []) {
+    if (isSupportedPlanLocale(loc)) requiredSet.add(loc);
+  }
+  const collectKeys = (obj: unknown): void => {
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      for (const k of Object.keys(obj as Record<string, unknown>)) {
+        if (isSupportedPlanLocale(k)) requiredSet.add(k);
+      }
+    }
+  };
+  collectKeys(plan.localized);
+  const pkgEntries: Array<{ package_id: string; localized?: Partial<Record<string, { title?: unknown }>> }> = [];
+  if (Array.isArray(plan.package_specs) && plan.package_specs.length > 0) {
+    for (const ps of plan.package_specs) {
+      if (ps && typeof ps.package_id === 'string') {
+        collectKeys(ps.localized);
+        pkgEntries.push({ package_id: ps.package_id, ...(ps.localized ? { localized: ps.localized } : {}) });
+      }
+    }
+  } else if (Array.isArray(plan.packages)) {
+    for (const p of plan.packages) {
+      if (typeof p === 'string') {
+        pkgEntries.push({ package_id: p });
+      } else if (p && typeof p === 'object' && typeof p.package_id === 'string') {
+        collectKeys(p.localized);
+        pkgEntries.push({ package_id: p.package_id, ...(p.localized ? { localized: p.localized } : {}) });
+      }
+    }
+  }
+  const cards = Array.isArray(plan.cards) ? plan.cards : [];
+  for (const c of cards) collectKeys(c?.localized);
+
+  const requiredLanguages: PlanContentLocale[] = ['en', ...[...requiredSet].filter((l) => l !== 'en').sort()];
+  const missingFields: string[] = [];
+  const completeLanguages: PlanContentLocale[] = [];
+
+  // Check English baseline completeness
+  const enMissing: string[] = [];
+  if (!isNonEmptyString(plan.milestone_id)) enMissing.push('milestone:en.milestone_id');
+  for (const c of cards) {
+    const cid = c.card_id ?? 'unknown';
+    if (!isNonEmptyString(c.initial_prompt)) enMissing.push(`card:${cid}:en.initial_prompt`);
+  }
+  if (enMissing.length === 0) completeLanguages.push('en');
+  else missingFields.push(...enMissing);
+
+  // Check every required non-English language atomically across milestone + all packages + all cards
+  for (const loc of requiredLanguages) {
+    if (loc === 'en') continue;
+    const locMissing: string[] = [];
+    if (!isNonEmptyString(plan.localized?.[loc]?.title)) {
+      locMissing.push(`milestone:${plan.milestone_id ?? 'unknown'}:${loc}.title`);
+    }
+    for (const pkg of pkgEntries) {
+      if (!isNonEmptyString(pkg.localized?.[loc]?.title)) {
+        locMissing.push(`package:${pkg.package_id}:${loc}.title`);
+      }
+    }
+    for (const c of cards) {
+      const cid = c.card_id ?? 'unknown';
+      const cLoc = c.localized?.[loc];
+      if (!isNonEmptyString(cLoc?.title)) {
+        locMissing.push(`card:${cid}:${loc}.title`);
+      }
+      if (!isNonEmptyString(cLoc?.initial_prompt)) {
+        locMissing.push(`card:${cid}:${loc}.initial_prompt`);
+      }
+      if (isNonEmptyString(c.review_prompt) && !isNonEmptyString(cLoc?.review_prompt)) {
+        locMissing.push(`card:${cid}:${loc}.review_prompt`);
+      }
+    }
+    if (locMissing.length === 0 && enMissing.length === 0) {
+      completeLanguages.push(loc);
+    } else {
+      missingFields.push(...locMissing);
+    }
+  }
+
+  return {
+    required_languages: requiredLanguages,
+    complete_languages: completeLanguages,
+    atomic_complete: missingFields.length === 0 && completeLanguages.length === requiredLanguages.length,
+    missing_fields: missingFields,
+  };
+}
+
 /** Validate and normalize an AutonomousPlanSpec using the exact canonical plan_digest algorithm
  * shared by both preview and approveAndStartPlan. */
 export function normalizeAutonomousPlan(
@@ -235,8 +567,9 @@ export function normalizeAutonomousPlan(
   plan: AutonomousPlanSpec,
   actorRef: string,
   sessionRef: string,
+  requiredLanguages?: readonly PlanContentLocale[],
 ): StoredAutonomousPlanBody {
-  return validateAndNormalizePlan(projectId, plan, actorRef, sessionRef);
+  return validateAndNormalizePlan(projectId, plan, actorRef, sessionRef, requiredLanguages);
 }
 
 function validateAndNormalizePlan(
@@ -244,6 +577,7 @@ function validateAndNormalizePlan(
   plan: AutonomousPlanSpec,
   actorRef: string,
   sessionRef: string,
+  explicitRequiredLanguages?: readonly PlanContentLocale[],
 ): StoredAutonomousPlanBody {
   if (!plan || typeof plan !== 'object') {
     throw new ProtocolError('INVALID_ARGUMENT', 'Autonomous delivery plan is required.');
@@ -257,6 +591,30 @@ function validateAndNormalizePlan(
   if (!Array.isArray(plan.cards) || plan.cards.length === 0) {
     throw new ProtocolError('INVALID_ARGUMENT', 'Plan must declare at least one card.');
   }
+
+  const discoveredLocales = new Set<PlanContentLocale>();
+  let declaredDesignLanguages: PlanContentLocale[] | null = null;
+  if (plan.design_content_languages !== undefined && plan.design_content_languages !== null) {
+    if (!Array.isArray(plan.design_content_languages) || plan.design_content_languages.length === 0) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'design_content_languages must be a non-empty array containing "en".');
+    }
+    const unique: PlanContentLocale[] = [];
+    for (const rawLoc of plan.design_content_languages) {
+      if (!isSupportedPlanLocale(rawLoc)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `Unsupported language in design_content_languages: "${String(rawLoc)}".`);
+      }
+      if (unique.includes(rawLoc)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `Duplicate language in design_content_languages: "${rawLoc}".`);
+      }
+      unique.push(rawLoc);
+      discoveredLocales.add(rawLoc);
+    }
+    if (!unique.includes('en')) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'design_content_languages must include English baseline "en".');
+    }
+    declaredDesignLanguages = ['en', ...unique.filter((l) => l !== 'en').sort()];
+  }
+  const normalizedPlanLocalized = normalizeLocalizedTitleMap(plan.localized, 'plan', discoveredLocales);
 
   const pkgIds = new Set<string>();
   const normalizedPackages: AutonomousPackageSpec[] = [];
@@ -275,9 +633,11 @@ function validateAndNormalizePlan(
         validateCheckNetworkPolicy(chk?.network_policy, `package "${id}" integration check "${chk?.id ?? ''}"`);
       }
     }
+    const pkgLocalized = normalizeLocalizedTitleMap(pkg.localized, `package "${id}"`, discoveredLocales);
     normalizedPackages.push({
       package_id: id,
       ...(pkg.title ? { title: pkg.title } : {}),
+      ...(pkgLocalized ? { localized: pkgLocalized } : {}),
       ...(Array.isArray(pkg.integration_checks) ? { integration_checks: pkg.integration_checks } : {}),
     });
   }
@@ -345,13 +705,79 @@ function validateAndNormalizePlan(
       }
       if (!depSteps.includes(depStep)) depSteps.push(depStep);
     }
+    const cardLocalized = normalizeLocalizedCardMap(
+      card.localized,
+      `card "${cid}"`,
+      isNonEmptyString(card.review_prompt),
+      discoveredLocales,
+    );
     return {
       ...card,
       card_id: cid,
       step_id: sid,
       depends_on: depSteps,
+      ...(cardLocalized ? { localized: cardLocalized } : {}),
     };
   });
+
+  // Atomic bilingual completeness gate: English baseline + every selected/present non-English language
+  // MUST be 100% complete across milestone, all packages, and all cards — partial translation is rejected!
+  const requiredNonEn = new Set<PlanContentLocale>();
+  for (const loc of explicitRequiredLanguages ?? []) {
+    if (loc !== 'en' && isSupportedPlanLocale(loc)) requiredNonEn.add(loc);
+  }
+  for (const loc of discoveredLocales) {
+    if (loc !== 'en') requiredNonEn.add(loc);
+  }
+  if (requiredNonEn.size > 0) {
+    const requiredList: PlanContentLocale[] = ['en', ...[...requiredNonEn].sort()];
+    const report = evaluatePlanBilingualCompleteness(
+      {
+        milestone_id: plan.milestone_id.trim(),
+        ...(plan.title !== undefined ? { title: plan.title } : {}),
+        design_content_languages: requiredList,
+        ...(normalizedPlanLocalized ? { localized: normalizedPlanLocalized } : {}),
+        package_specs: normalizedPackages,
+        cards: normalizedCards,
+      },
+      requiredList,
+    );
+    if (!report.atomic_complete) {
+      const preview = report.missing_fields.slice(0, 8).join(', ');
+      const suffix = report.missing_fields.length > 8 ? ` (+${report.missing_fields.length - 8} more)` : '';
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        `bilingual_incomplete: atomic bilingual completion requires English ("en") and all selected languages (${requiredList.join(', ')}) on every milestone, package, and card. Missing: ${preview}${suffix}`,
+      );
+    }
+    // Verify optional localized['en'] baseline consistency if supplied
+    if (normalizedPlanLocalized?.en && plan.title && normalizedPlanLocalized.en.title !== plan.title.trim()) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'bilingual_english_mismatch: plan.localized.en.title must match plan.title.');
+    }
+    for (const pkg of normalizedPackages) {
+      if (pkg.localized?.en && pkg.title && pkg.localized.en.title !== pkg.title.trim()) {
+        throw new ProtocolError('INVALID_ARGUMENT', `bilingual_english_mismatch: package "${pkg.package_id}" localized.en.title must match package.title.`);
+      }
+    }
+    for (const c of normalizedCards) {
+      if (c.localized?.en) {
+        if (c.title && c.localized.en.title !== c.title.trim()) {
+          throw new ProtocolError('INVALID_ARGUMENT', `bilingual_english_mismatch: card "${c.card_id}" localized.en.title must match card.title.`);
+        }
+        if (c.localized.en.initial_prompt !== c.initial_prompt.trim()) {
+          throw new ProtocolError('INVALID_ARGUMENT', `bilingual_english_mismatch: card "${c.card_id}" localized.en.initial_prompt must match card.initial_prompt.`);
+        }
+      }
+    }
+    if (!declaredDesignLanguages) {
+      declaredDesignLanguages = requiredList;
+    } else {
+      for (const loc of requiredNonEn) {
+        if (!declaredDesignLanguages.includes(loc)) declaredDesignLanguages.push(loc);
+      }
+      declaredDesignLanguages = ['en', ...declaredDesignLanguages.filter((l) => l !== 'en').sort()];
+    }
+  }
 
   // Cycle check (DFS 3-color).
   const depsByStep = new Map(normalizedCards.map((c) => [c.step_id, c.depends_on]));
@@ -416,18 +842,225 @@ function validateAndNormalizePlan(
     };
   }
 
+  let normalizedRoleSeatRouting: FrozenRoleSeatRouting | null = null;
+  if (plan.role_seat_routing !== undefined && plan.role_seat_routing !== null) {
+    if (typeof plan.role_seat_routing !== 'object' || Array.isArray(plan.role_seat_routing)) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'role_seat_routing must be an object.');
+    }
+    const rawRouting = plan.role_seat_routing as unknown as Record<string, unknown>;
+    const allowedRoutingKeys = new Set(['primary_host', 'implementation', 'repair', 'complex_repair', 'internal_review']);
+    for (const k of Object.keys(rawRouting)) {
+      if (!allowedRoutingKeys.has(k)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `role_seat_routing contains unknown key: ${k}`);
+      }
+    }
+    const primaryHost = rawRouting.primary_host;
+    if (primaryHost !== 'codex' && primaryHost !== 'claude' && primaryHost !== 'agy') {
+      throw new ProtocolError('INVALID_ARGUMENT', 'role_seat_routing.primary_host must be "codex", "claude", or "agy".');
+    }
+    const normalizeSeat = (rawSeat: unknown, roleName: string, isInternalReview: boolean): FrozenRoleSeatSpec | undefined => {
+      if (rawSeat === undefined || rawSeat === null) return undefined;
+      if (typeof rawSeat !== 'object' || Array.isArray(rawSeat)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `role_seat_routing.${roleName} must be an object.`);
+      }
+      const seatObj = rawSeat as Record<string, unknown>;
+      const rawAdapter = typeof seatObj.adapter_id === 'string' ? seatObj.adapter_id.trim() : '';
+      if (!rawAdapter) {
+        throw new ProtocolError('INVALID_ARGUMENT', `role_seat_routing.${roleName}.adapter_id must be a non-empty string.`);
+      }
+      const adapterId = isInternalReview
+        ? resolveHostInternalReviewerAdapterId(rawAdapter, primaryHost)
+        : canonicalizeExecutionAdapterId(rawAdapter);
+      let modelId: string | null = null;
+      if (seatObj.model_id !== undefined && seatObj.model_id !== null) {
+        if (typeof seatObj.model_id !== 'string') {
+          throw new ProtocolError('INVALID_ARGUMENT', `role_seat_routing.${roleName}.model_id must be a string or null.`);
+        }
+        const trimmedModel = seatObj.model_id.trim();
+        modelId = trimmedModel && trimmedModel !== 'default' ? trimmedModel : null;
+      }
+      let effort: RoleSeatReasoningEffort | null = null;
+      if (seatObj.reasoning_effort !== undefined && seatObj.reasoning_effort !== null) {
+        if (!isValidReasoningEffort(seatObj.reasoning_effort)) {
+          throw new ProtocolError('INVALID_ARGUMENT', `role_seat_routing.${roleName}.reasoning_effort must be one of ${VALID_REASONING_EFFORTS.join(', ')}, or null.`);
+        }
+        effort = seatObj.reasoning_effort;
+      }
+      // Core 5 seats (including internal review) are always enabled; normalize legacy `enabled: false` to `true`.
+      const enabled = isInternalReview ? true : seatObj.enabled === undefined ? undefined : true;
+      return {
+        adapter_id: adapterId,
+        model_id: modelId,
+        reasoning_effort: effort,
+        ...(enabled !== undefined ? { enabled } : {}),
+      };
+    };
+    const implSeat = normalizeSeat(rawRouting.implementation, 'implementation', false);
+    const repairSeat = normalizeSeat(rawRouting.repair, 'repair', false);
+    const complexSeat = normalizeSeat(rawRouting.complex_repair, 'complex_repair', false);
+    const internalRevSeat = normalizeSeat(rawRouting.internal_review, 'internal_review', true);
+    normalizedRoleSeatRouting = {
+      primary_host: primaryHost,
+      ...(implSeat ? { implementation: implSeat } : {}),
+      ...(repairSeat ? { repair: repairSeat } : {}),
+      ...(complexSeat ? { complex_repair: complexSeat } : {}),
+      ...(internalRevSeat ? { internal_review: internalRevSeat } : {}),
+    };
+  }
+
+  let normalizedExternalReviewRouting: FrozenExternalReviewerRouting | null = null;
+  if (plan.external_review_routing !== undefined && plan.external_review_routing !== null) {
+    if (typeof plan.external_review_routing !== 'object' || Array.isArray(plan.external_review_routing)) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing must be an object.');
+    }
+    const rawExt = plan.external_review_routing as unknown as Record<string, unknown>;
+    const strategy = rawExt.strategy === 'round_robin' ? 'round_robin' : rawExt.strategy === 'priority' ? 'priority' : null;
+    if (!strategy) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing.strategy must be "priority" or "round_robin".');
+    }
+    const rawOffset = rawExt.round_robin_offset ?? 0;
+    if (typeof rawOffset !== 'number' || !Number.isInteger(rawOffset) || rawOffset < 0) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing.round_robin_offset must be a non-negative integer.');
+    }
+    if (!Array.isArray(rawExt.seats)) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing.seats must be an array.');
+    }
+    const seats: FrozenExternalReviewerSeat[] = [];
+    const seenSeatIds = new Set<string>();
+    for (const rawSeat of rawExt.seats) {
+      if (!rawSeat || typeof rawSeat !== 'object' || Array.isArray(rawSeat)) {
+        throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing.seats entries must be objects.');
+      }
+      const sObj = rawSeat as Record<string, unknown>;
+      if (typeof sObj.seat_id !== 'string' || !sObj.seat_id.trim()) {
+        throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing seat requires a non-empty seat_id.');
+      }
+      if (typeof sObj.adapter_id !== 'string' || !sObj.adapter_id.trim()) {
+        throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing seat requires a non-empty adapter_id.');
+      }
+      const seatId = sObj.seat_id.trim();
+      if (seenSeatIds.has(seatId)) {
+        throw new ProtocolError('INVALID_ARGUMENT', `external_review_routing contains duplicate seat_id "${seatId}".`);
+      }
+      seenSeatIds.add(seatId);
+      const adapterId = canonicalizeExecutionAdapterId(sObj.adapter_id);
+      const modelId =
+        sObj.model_id === undefined || sObj.model_id === null || (typeof sObj.model_id === 'string' && !sObj.model_id.trim())
+          ? null
+          : typeof sObj.model_id === 'string'
+            ? sObj.model_id.trim()
+            : (() => {
+                throw new ProtocolError('INVALID_ARGUMENT', `external_review_routing seat "${seatId}" model_id must be a string or null.`);
+              })();
+      let effort: ReasoningEffort | null = null;
+      if (sObj.reasoning_effort !== undefined && sObj.reasoning_effort !== null && sObj.reasoning_effort !== '') {
+        if (typeof sObj.reasoning_effort !== 'string' || !isValidReasoningEffort(sObj.reasoning_effort)) {
+          throw new ProtocolError('INVALID_ARGUMENT', `external_review_routing seat "${seatId}" has invalid reasoning_effort.`);
+        }
+        effort = sObj.reasoning_effort;
+      }
+      const priority = typeof sObj.priority === 'number' && Number.isFinite(sObj.priority) ? Math.trunc(sObj.priority) : 100;
+      const purposes = Array.isArray(sObj.purposes)
+        ? [...new Set(sObj.purposes.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim()))]
+        : [];
+      const tags = Array.isArray(sObj.tags)
+        ? [...new Set(sObj.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim()))]
+        : [];
+      seats.push({
+        seat_id: seatId,
+        adapter_id: adapterId,
+        model_id: modelId,
+        reasoning_effort: effort,
+        priority,
+        purposes,
+        tags,
+      });
+    }
+    let tagPriorities: Record<string, number> | undefined;
+    if (rawExt.tag_priorities !== undefined && rawExt.tag_priorities !== null) {
+      if (typeof rawExt.tag_priorities !== 'object' || Array.isArray(rawExt.tag_priorities)) {
+        throw new ProtocolError('INVALID_ARGUMENT', 'external_review_routing.tag_priorities must be an object.');
+      }
+      tagPriorities = {};
+      for (const [tk, tv] of Object.entries(rawExt.tag_priorities as Record<string, unknown>)) {
+        if (tk.trim() && typeof tv === 'number' && Number.isFinite(tv)) {
+          tagPriorities[tk.trim()] = Math.trunc(tv);
+        }
+      }
+    }
+    normalizedExternalReviewRouting = {
+      strategy,
+      round_robin_offset: rawOffset,
+      seats,
+      ...(tagPriorities && Object.keys(tagPriorities).length > 0 ? { tag_priorities: tagPriorities } : {}),
+    };
+  }
+
+  const normalizedWorkerAdapterId = canonicalizeExecutionAdapterId(plan.worker_adapter_id?.trim() || 'codex-cli');
+  let normalizedInternalReviewerId =
+    typeof plan.internal_reviewer_adapter_id === 'string' && plan.internal_reviewer_adapter_id.trim()
+      ? canonicalizeExecutionAdapterId(plan.internal_reviewer_adapter_id)
+      : null;
+  // R1-01: Formal seat-routed plans always enforce host internal independent review — legacy null/disabled fields are normalized to active.
+  if (normalizedRoleSeatRouting?.internal_review) {
+    normalizedRoleSeatRouting.internal_review.enabled = true;
+    if (!normalizedInternalReviewerId) {
+      normalizedInternalReviewerId = canonicalizeExecutionAdapterId(normalizedRoleSeatRouting.internal_review.adapter_id);
+    }
+  }
+
+  let normalizedExternalReviewerId =
+    typeof plan.external_reviewer_adapter_id === 'string' && plan.external_reviewer_adapter_id.trim()
+      ? canonicalizeExecutionAdapterId(plan.external_reviewer_adapter_id)
+      : null;
+  if (normalizedExternalReviewRouting) {
+    const firstCardSeat = selectExternalReviewSeatForCard({
+      routing: normalizedExternalReviewRouting,
+      card: normalizedCards[0] ?? null,
+      card_index: 0,
+      purpose: 'card_review',
+    });
+    if (!normalizedExternalReviewerId && firstCardSeat) {
+      normalizedExternalReviewerId = firstCardSeat.adapter_id;
+    }
+  }
+
+  // Enforce consistent card-level verification_policy on seat-routed plans so legacy `internal_independent_review_enabled: false`
+  // can never silently produce a zero-review plan while preserving non-seat-routed low-level engine plans untouched.
+  const finalNormalizedCards = normalizedRoleSeatRouting?.internal_review
+    ? normalizedCards.map((c) => {
+        const vp = { ...(c.verification_policy ?? {}) };
+        vp.internal_independent_review_enabled = true;
+        if (normalizedExternalReviewRouting !== null) {
+          const cardSeat = selectExternalReviewSeatForCard({
+            routing: normalizedExternalReviewRouting,
+            card: c,
+            card_index: normalizedCards.indexOf(c),
+            purpose: 'card_review',
+          });
+          vp.external_reviewer_configured = Boolean(cardSeat || normalizedExternalReviewerId);
+          vp.external_review_mode = vp.external_reviewer_configured ? 'required' : 'optional';
+        }
+        return { ...c, verification_policy: vp };
+      })
+    : normalizedCards;
+
   const canonicalPlanPayload = {
     milestone_id: plan.milestone_id.trim(),
     packages: normalizedPackages,
-    cards: normalizedCards,
-    worker_adapter_id: plan.worker_adapter_id?.trim() || 'codex-cli',
-    internal_reviewer_adapter_id: plan.internal_reviewer_adapter_id ?? null,
-    external_reviewer_adapter_id: plan.external_reviewer_adapter_id ?? null,
+    cards: finalNormalizedCards,
+    worker_adapter_id: normalizedWorkerAdapterId,
+    internal_reviewer_adapter_id: normalizedInternalReviewerId,
+    external_reviewer_adapter_id: normalizedExternalReviewerId,
+    ...(normalizedRoleSeatRouting !== null ? { role_seat_routing: normalizedRoleSeatRouting } : {}),
+    ...(normalizedExternalReviewRouting !== null ? { external_review_routing: normalizedExternalReviewRouting } : {}),
     account_group_id: plan.account_group_id?.trim() || 'default-local',
     resource_scope_id: plan.resource_scope_id?.trim() || projectId,
     budget_limit_units: normalizedBudgetLimit,
     ...(normalizedOverheadBudgetLimit !== null ? { overhead_budget_limit_units: normalizedOverheadBudgetLimit } : {}),
     ...(normalizedCheckRuntime !== null ? { check_runtime: normalizedCheckRuntime } : {}),
+    ...(declaredDesignLanguages !== null ? { design_content_languages: declaredDesignLanguages } : {}),
+    ...(normalizedPlanLocalized !== undefined ? { localized: normalizedPlanLocalized } : {}),
   };
   const planDigest = canonicalDigest(canonicalPlanPayload);
 
@@ -435,13 +1068,17 @@ function validateAndNormalizePlan(
     kind: 'autonomous_delivery_plan_v1',
     milestone_id: canonicalPlanPayload.milestone_id,
     title: plan.title?.trim() || canonicalPlanPayload.milestone_id,
+    ...(declaredDesignLanguages !== null ? { design_content_languages: declaredDesignLanguages } : {}),
+    ...(normalizedPlanLocalized !== undefined ? { localized: normalizedPlanLocalized } : {}),
     plan_digest: planDigest,
     packages: normalizedPackages.map((p) => p.package_id),
     package_specs: normalizedPackages,
-    cards: normalizedCards,
+    cards: finalNormalizedCards,
     worker_adapter_id: canonicalPlanPayload.worker_adapter_id,
     internal_reviewer_adapter_id: canonicalPlanPayload.internal_reviewer_adapter_id,
     external_reviewer_adapter_id: canonicalPlanPayload.external_reviewer_adapter_id,
+    ...(normalizedRoleSeatRouting !== null ? { role_seat_routing: normalizedRoleSeatRouting } : {}),
+    ...(normalizedExternalReviewRouting !== null ? { external_review_routing: normalizedExternalReviewRouting } : {}),
     account_group_id: canonicalPlanPayload.account_group_id,
     resource_scope_id: canonicalPlanPayload.resource_scope_id,
     budget_limit_units: canonicalPlanPayload.budget_limit_units,
@@ -473,13 +1110,22 @@ export function approveAndStartPlan(input: {
    * while keeping full `steps.dependencies`. Formal service callers leave this false so
    * `definition_conflict:promotion_required_on_readonly_predecessor:*` stays enforced. */
   readonly_completion_only_dependencies?: boolean;
+  /** Optional policy-enforced design languages (e.g. ['en', 'zh-CN']); when non-English locales are
+   * included, plan approval fails closed unless EVERY milestone, package, and card is atomically complete. */
+  required_languages?: readonly PlanContentLocale[];
 }): ApprovePlanResult {
   if (!input.approval_id || !input.approval_id.trim()) {
     throw new ProtocolError('INVALID_ARGUMENT', 'approval_id is required.');
   }
   ensureAutonomousDeliverySchema(input.project_db, input.control_db ?? null);
   const approvalId = input.approval_id.trim();
-  const normalized = validateAndNormalizePlan(input.project_id, input.plan, input.actor_ref, input.session_ref);
+  const normalized = validateAndNormalizePlan(
+    input.project_id,
+    input.plan,
+    input.actor_ref,
+    input.session_ref,
+    input.required_languages,
+  );
   const atomicEvent = input.require_atomic_approval_event === true;
 
   const res = atomic(input.project_db, () => {

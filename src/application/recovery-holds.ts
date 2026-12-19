@@ -470,6 +470,7 @@ export function reconcileOrphanedBudgetHolds(
           summary?: string | null;
           fault_classification?: string | null;
           findings?: unknown[] | null;
+          localized?: unknown;
           raw_output_excerpt?: string | null;
           observed_cli_version?: string | null;
           native_session_id?: string | null;
@@ -495,6 +496,7 @@ export function reconcileOrphanedBudgetHolds(
           fault_classification: parsedResp.fault_classification ?? (outcome === 'passed' ? 'none' : 'execution_fault'),
           summary: parsedResp.summary ?? null,
           findings: Array.isArray(parsedResp.findings) ? parsedResp.findings : [],
+          ...(parsedResp.localized && typeof parsedResp.localized === 'object' ? { localized: parsedResp.localized } : {}),
           raw_output_excerpt: parsedResp.raw_output_excerpt ?? null,
           observed_cli_version: parsedResp.observed_cli_version ?? null,
           usage: parsedResp.usage ?? null,
@@ -874,6 +876,7 @@ export function reconcileOrphanedBudgetHolds(
         summary?: string | null;
         fault_classification?: string | null;
         findings?: unknown[] | null;
+        localized?: unknown;
         raw_output_excerpt?: string | null;
         observed_cli_version?: string | null;
         native_session_id?: string | null;
@@ -904,6 +907,7 @@ export function reconcileOrphanedBudgetHolds(
         fault_classification: parsedResp.fault_classification ?? (outcome === 'passed' ? 'none' : 'execution_fault'),
         summary: parsedResp.summary ?? null,
         findings: Array.isArray(parsedResp.findings) ? parsedResp.findings : [],
+        ...(parsedResp.localized && typeof parsedResp.localized === 'object' ? { localized: parsedResp.localized } : {}),
         raw_output_excerpt: parsedResp.raw_output_excerpt ?? null,
         observed_cli_version: parsedResp.observed_cli_version ?? null,
         usage: parsedResp.usage ?? null,

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { resolveExistingPathPosixOrder } from '../host/shared/trusted-paths.ts';
@@ -49,23 +49,85 @@ export interface AcceptanceEvaluationResult {
   closeout_snapshot_digest?: string | null;
 }
 
+function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function readLiveSnapshot(formalRoot: string, scopePaths: readonly string[]): PromotedFileSnapshot[] {
   const formalReal = resolveExistingPathPosixOrder(formalRoot);
-  const sortedPaths = [...new Set(scopePaths)].sort();
-  return sortedPaths.map((relPath) => {
+  const sortedPaths = [...new Set(scopePaths)].sort(compareCodeUnit);
+  const entriesByPath = new Map<string, PromotedFileSnapshot>();
+
+  const recordRegularFile = (relPath: string, absPath: string, mode: number) => {
+    const bytes = readFileSync(absPath);
+    const sha256 = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+    entriesByPath.set(relPath, { path: relPath, present: true, sha256, mode: mode & 0o777 });
+  };
+
+  const walkDirectory = (dirRel: string, dirAbs: string) => {
+    const names = readdirSync(dirAbs).sort(compareCodeUnit);
+    for (const name of names) {
+      const childRel = `${dirRel}/${name}`;
+      const childAbs = join(dirAbs, name);
+      const childSt = lstatSync(childAbs);
+      if (childSt.isSymbolicLink()) {
+        throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${childRel}`);
+      }
+      if (childSt.isDirectory()) {
+        walkDirectory(childRel, childAbs);
+      } else if (childSt.isFile()) {
+        recordRegularFile(childRel, childAbs, childSt.mode);
+      } else {
+        throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${childRel}`);
+      }
+    }
+  };
+
+  for (const relPath of sortedPaths) {
     assertRelPath(relPath);
+    const segments = relPath.split('/');
+    let curAbs = formalReal;
+    let blockedByFileAncestor = false;
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      curAbs = join(curAbs, segments[i]!);
+      let ancSt;
+      try {
+        ancSt = lstatSync(curAbs);
+      } catch {
+        break;
+      }
+      if (ancSt.isSymbolicLink()) {
+        throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${relPath}`);
+      }
+      if (!ancSt.isDirectory()) {
+        if (ancSt.isFile()) {
+          blockedByFileAncestor = true;
+          break;
+        }
+        throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${relPath}`);
+      }
+    }
     const abs = join(formalReal, relPath);
-    if (!existsSync(abs)) {
-      return { path: relPath, present: false, sha256: null, mode: null };
+    if (blockedByFileAncestor || !existsSync(abs)) {
+      if (!entriesByPath.has(relPath)) {
+        entriesByPath.set(relPath, { path: relPath, present: false, sha256: null, mode: null });
+      }
+      continue;
     }
     const st = lstatSync(abs);
-    if (st.isSymbolicLink() || !st.isFile()) {
+    if (st.isSymbolicLink()) {
       throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${relPath}`);
     }
-    const bytes = readFileSync(abs);
-    const sha256 = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
-    return { path: relPath, present: true, sha256, mode: st.mode & 0o777 };
-  });
+    if (st.isDirectory()) {
+      walkDirectory(relPath, abs);
+    } else if (st.isFile()) {
+      recordRegularFile(relPath, abs, st.mode);
+    } else {
+      throw new ProtocolError('FORBIDDEN', `Non-regular file or symlink in acceptance scope: ${relPath}`);
+    }
+  }
+
+  return [...entriesByPath.values()].sort((a, b) => compareCodeUnit(a.path, b.path));
 }
 
 export function computeLiveCandidateDigest(formalRoot: string, scopePaths: readonly string[]): string {
@@ -170,15 +232,19 @@ export function presentFinalCandidate(input: {
   }
 
   const liveEntries = readLiveSnapshot(input.formal_root, scopePaths);
-  for (const live of liveEntries) {
-    const expected = promotedByPath.get(live.path);
-    if (expected) {
-      if (live.present !== expected.present || live.sha256 !== expected.sha256 || (expected.mode !== null && live.mode !== expected.mode)) {
-        throw new ProtocolError(
-          'VERSION_CONFLICT',
-          `Live repository file "${live.path}" drifted from promoted integrated bytes; re-verify before presenting.`,
-        );
-      }
+  const liveByPath = new Map<string, PromotedFileSnapshot>(liveEntries.map((e) => [e.path, e]));
+  for (const [expectedPath, expected] of promotedByPath) {
+    const live = liveByPath.get(expectedPath);
+    if (
+      !live ||
+      live.present !== expected.present ||
+      live.sha256 !== expected.sha256 ||
+      (expected.mode !== null && live.mode !== expected.mode)
+    ) {
+      throw new ProtocolError(
+        'VERSION_CONFLICT',
+        `Live repository file "${expectedPath}" drifted from promoted integrated bytes; re-verify before presenting.`,
+      );
     }
   }
 

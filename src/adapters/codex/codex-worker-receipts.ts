@@ -32,6 +32,13 @@ import {
 } from '../../domain/execution/adapters.ts';
 import { ProtocolError } from '../../protocol/errors.ts';
 import { workerEnvironment } from '../../application/verification-policy.ts';
+import {
+  CODEX_AUTONOMOUS_VERSION_MATRIX_REVISION,
+  assessCodexAutonomousVersion,
+  compareAutonomousVersions,
+  isAutonomousVersionRangeUpgradeCompatible,
+  parseCodexAutonomousVersion,
+} from '../autonomous-version-matrix.ts';
 
 import { probeExecutableVersion, resolveCodexExecutable } from './codex-worker-config.ts';
 import { realpathOrSelf } from './codex-worker-parsing.ts';
@@ -87,6 +94,18 @@ export interface CodexBehaviorReceipt {
   method: 'authorized_metered_qualification' | 'app_server_verified' | 'external_receipt';
 }
 
+export type CodexReceiptMatchMode = 'exact_sha256' | 'compatible_version_range' | 'none';
+
+export interface CodexBinaryCircuitBreakerRevocation {
+  version: 1;
+  adapter_id: 'codex-cli';
+  executable_sha256: string;
+  executable_path: string;
+  observed_version: string | null;
+  reasons: string[];
+  revoked_at: string;
+}
+
 export interface CodexBehavioralProbeResult {
   executable_path: string | null;
   executable_sha256: string | null;
@@ -102,6 +121,9 @@ export interface CodexBehavioralProbeResult {
     top_help_ok: boolean;
     discovery_only: boolean;
     behavior_method: 'none' | 'bound_receipt';
+    match_mode?: CodexReceiptMatchMode;
+    matrix_revision?: string | null;
+    revoked_by_circuit_breaker?: boolean;
     approval_behavior_ok: boolean;
     same_thread_behavior_ok: boolean;
     supervisor_behavior_ok: boolean;
@@ -206,6 +228,76 @@ export function codexQualificationRunReceiptPath(qualificationRoot: string, qual
   return join(realpathOrSelf(qualificationRoot), 'qualification-receipts', `run-${qualificationRunId}.json`);
 }
 
+export function codexRevocationFilePath(qualificationRoot: string, executableSha256: string): string {
+  if (!/^[a-f0-9]{64}$/.test(executableSha256)) {
+    throw new ProtocolError('INVALID_ARGUMENT', 'Invalid executable SHA-256 digest for Codex circuit-breaker revocation.');
+  }
+  return join(realpathOrSelf(qualificationRoot), 'qualification-receipts', `revoked-${executableSha256}.json`);
+}
+
+export function readCodexBinaryCircuitBreakerRevocation(
+  qualificationRoot: string,
+  executableSha256: string,
+): { revoked: boolean; record: CodexBinaryCircuitBreakerRevocation | null; corrupt: boolean; path: string | null } {
+  let target: string;
+  try {
+    target = codexRevocationFilePath(qualificationRoot, executableSha256);
+  } catch {
+    return { revoked: false, record: null, corrupt: false, path: null };
+  }
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { revoked: true, record: null, corrupt: true, path: target };
+    }
+    const parsed = JSON.parse(readFileSync(target, 'utf8')) as Partial<CodexBinaryCircuitBreakerRevocation>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.version !== 1 ||
+      parsed.adapter_id !== 'codex-cli' ||
+      parsed.executable_sha256 !== executableSha256 ||
+      typeof parsed.revoked_at !== 'string' ||
+      !Number.isFinite(Date.parse(parsed.revoked_at))
+    ) {
+      return { revoked: true, record: null, corrupt: true, path: target };
+    }
+    return { revoked: true, record: parsed as CodexBinaryCircuitBreakerRevocation, corrupt: false, path: target };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { revoked: false, record: null, corrupt: false, path: null };
+    }
+    return { revoked: true, record: null, corrupt: true, path: target };
+  }
+}
+
+export function writeCodexBinaryCircuitBreakerRevocation(
+  qualificationRoot: string,
+  input: {
+    executable_sha256: string;
+    executable_path: string;
+    observed_version: string | null;
+    reasons: readonly string[];
+  },
+): string {
+  const target = codexRevocationFilePath(qualificationRoot, input.executable_sha256);
+  const dir = dirname(target);
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+    throw new ProtocolError('FORBIDDEN', `Codex qualification receipts directory must not be a symlink: ${dir}`);
+  }
+  const record: CodexBinaryCircuitBreakerRevocation = {
+    version: 1,
+    adapter_id: 'codex-cli',
+    executable_sha256: input.executable_sha256,
+    executable_path: realpathOrSelf(input.executable_path),
+    observed_version: input.observed_version,
+    reasons: [...new Set(input.reasons.filter((r) => typeof r === 'string' && r.trim().length > 0))].slice(0, 16),
+    revoked_at: new Date().toISOString(),
+  };
+  writeJsonAtomicPrivate(target, record);
+  return target;
+}
+
 export function readBoundCodexBehaviorReceipt(
   qualificationRoot: string,
   executableSha256: string,
@@ -262,15 +354,25 @@ export function writeBoundCodexBehaviorReceipt(
   return target;
 }
 
-/** Strictly verify that a `CodexBehaviorReceipt` matches `(realExe, exeSha256, versionLine)` AND
- * carries genuine per-capability behavioral evidence (rejecting ID-only and routing-error claims!). */
+/** Verify that a `CodexBehaviorReceipt` matches `(realExe, exeSha256, versionLine)` — either via exact
+ * binary SHA-256 + version equality OR, when `strictBinarySha256 !== true`, via compatible autonomous
+ * version-range upgrade (`>= 0.174.0-alpha.17 and < 1.0.0`, same canonical executable path, anti-downgrade,
+ * 0-slot offline surface verified, and not revoked by runtime circuit breaker) — AND carries genuine
+ * per-capability behavioral evidence (rejecting ID-only and routing-error claims!). */
 export function validateCodexBehaviorReceipt(
   rec: CodexBehaviorReceipt | null | undefined,
   realExe: string,
   exeSha256: string,
   versionLine: string | null,
+  options?: {
+    surfaceDiscoveryOk?: boolean | undefined;
+    strictBinarySha256?: boolean | undefined;
+    revokedByCircuitBreaker?: boolean | undefined;
+  },
 ): {
   matched_identity: boolean;
+  match_mode: CodexReceiptMatchMode;
+  matrix_revision: string | null;
   approval_ok: boolean;
   same_thread_ok: boolean;
   supervisor_ok: boolean;
@@ -279,11 +381,44 @@ export function validateCodexBehaviorReceipt(
     !rec ||
     typeof rec !== 'object' ||
     !versionLine ||
-    realpathOrSelf(rec.executable_path) !== realExe ||
-    rec.executable_sha256 !== exeSha256 ||
-    rec.observed_version !== versionLine
+    options?.revokedByCircuitBreaker === true ||
+    realpathOrSelf(rec.executable_path) !== realExe
   ) {
-    return { matched_identity: false, approval_ok: false, same_thread_ok: false, supervisor_ok: false };
+    return {
+      matched_identity: false,
+      match_mode: 'none',
+      matrix_revision: null,
+      approval_ok: false,
+      same_thread_ok: false,
+      supervisor_ok: false,
+    };
+  }
+
+  let matchMode: CodexReceiptMatchMode = 'none';
+  let matrixRevision: string | null = null;
+  if (rec.executable_sha256 === exeSha256 && rec.observed_version === versionLine) {
+    matchMode = 'exact_sha256';
+  } else if (
+    rec.executable_sha256 !== exeSha256 &&
+    options?.strictBinarySha256 !== true &&
+    options?.surfaceDiscoveryOk === true
+  ) {
+    const compat = isAutonomousVersionRangeUpgradeCompatible('codex', rec.observed_version, versionLine);
+    if (compat.compatible) {
+      matchMode = 'compatible_version_range';
+      matrixRevision = compat.matrixRevision;
+    }
+  }
+
+  if (matchMode === 'none') {
+    return {
+      matched_identity: false,
+      match_mode: 'none',
+      matrix_revision: null,
+      approval_ok: false,
+      same_thread_ok: false,
+      supervisor_ok: false,
+    };
   }
 
   const ae = rec.approval_evidence;
@@ -331,9 +466,226 @@ export function validateCodexBehaviorReceipt(
 
   return {
     matched_identity: true,
+    match_mode: matchMode,
+    matrix_revision: matrixRevision,
     approval_ok: approvalOk,
     same_thread_ok: sameThreadOk,
     supervisor_ok: supervisorOk,
+  };
+}
+
+function isCodexRevocationBlockingExactReceipt(
+  receipt: CodexBehaviorReceipt,
+  rev: ReturnType<typeof readCodexBinaryCircuitBreakerRevocation>,
+): boolean {
+  if (!rev.revoked) return false;
+  if (rev.corrupt || !rev.record) return true;
+  const recMs = Date.parse(receipt.verified_at);
+  const revMs = Date.parse(rev.record.revoked_at);
+  if (!Number.isFinite(recMs) || !Number.isFinite(revMs)) return true;
+  return recMs <= revMs;
+}
+
+export function readCodexFamilyCircuitBreakerState(
+  qualificationRoot: string,
+): { anyRevoked: boolean; corrupt: boolean; latestRevokedAtMs: number; latestPath: string | null } {
+  const dir = join(realpathOrSelf(qualificationRoot), 'qualification-receipts');
+  let names: string[];
+  try {
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      return { anyRevoked: true, corrupt: true, latestRevokedAtMs: Infinity, latestPath: dir };
+    }
+    names = readdirSync(dir)
+      .filter((name) => name.startsWith('revoked-') && name.endsWith('.json') && !name.includes('.tmp-'))
+      .sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { anyRevoked: false, corrupt: false, latestRevokedAtMs: -Infinity, latestPath: null };
+    }
+    return { anyRevoked: true, corrupt: true, latestRevokedAtMs: Infinity, latestPath: dir };
+  }
+  let anyRevoked = false;
+  let latestRevokedAtMs = -Infinity;
+  let latestPath: string | null = null;
+  for (const name of names) {
+    const target = join(dir, name);
+    const shaMatch = /^revoked-([a-f0-9]{64})\.json$/.exec(name);
+    if (!shaMatch) {
+      return { anyRevoked: true, corrupt: true, latestRevokedAtMs: Infinity, latestPath: target };
+    }
+    const rev = readCodexBinaryCircuitBreakerRevocation(qualificationRoot, shaMatch[1]!);
+    if (rev.corrupt || !rev.record) {
+      return { anyRevoked: true, corrupt: true, latestRevokedAtMs: Infinity, latestPath: target };
+    }
+    if (rev.revoked) {
+      const ms = Date.parse(rev.record.revoked_at);
+      if (!Number.isFinite(ms)) {
+        return { anyRevoked: true, corrupt: true, latestRevokedAtMs: Infinity, latestPath: target };
+      }
+      anyRevoked = true;
+      if (ms >= latestRevokedAtMs) {
+        latestRevokedAtMs = ms;
+        latestPath = target;
+      }
+    }
+  }
+  return { anyRevoked, corrupt: false, latestRevokedAtMs, latestPath };
+}
+
+/** Check whether a live Codex executable, the base receipt it would inherit from, or the entire Codex family
+ * has been revoked by a runtime circuit breaker newer than the receipt's qualification timestamp. */
+export function isCodexReceiptRevokedByCircuitBreaker(
+  qualificationRoot: string,
+  receipt: CodexBehaviorReceipt,
+  liveExecutableSha256: string,
+): boolean {
+  const familyRev = readCodexFamilyCircuitBreakerState(qualificationRoot);
+  if (familyRev.corrupt) return true;
+  const recMs = Date.parse(receipt.verified_at);
+  if (familyRev.anyRevoked && (!Number.isFinite(recMs) || recMs <= familyRev.latestRevokedAtMs)) {
+    return true;
+  }
+  const revLive = readCodexBinaryCircuitBreakerRevocation(qualificationRoot, liveExecutableSha256);
+  if (receipt.executable_sha256 === liveExecutableSha256) {
+    return isCodexRevocationBlockingExactReceipt(receipt, revLive);
+  }
+  if (revLive.revoked) return true;
+  if (typeof receipt.executable_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.executable_sha256)) {
+    return true;
+  }
+  const revBase = readCodexBinaryCircuitBreakerRevocation(qualificationRoot, receipt.executable_sha256);
+  return isCodexRevocationBlockingExactReceipt(receipt, revBase);
+}
+
+/** Resolve the authoritative Codex qualification receipt for a live executable:
+ * 1. Exact SHA-256 bound receipt (`<sha256>.json`), unless blocked by a newer runtime circuit-breaker revocation;
+ * 2. When `strictBinarySha256 !== true`, binary is not revoked, 0-slot offline CLI surface check succeeded, and
+ *    `observedVersion` falls inside `CODEX_AUTONOMOUS_COMPATIBLE_RANGE`, falls back to the highest-version valid
+ *    non-revoked receipt for the same canonical executable path with `observedVersion >= receipt.observed_version`. */
+export function resolveCodexBehaviorReceiptForBinary(
+  qualificationRoot: string,
+  input: {
+    executablePath: string;
+    executableSha256: string;
+    observedVersion: string | null;
+    surfaceDiscoveryOk: boolean;
+    strictBinarySha256?: boolean | undefined;
+  },
+): {
+  receipt: CodexBehaviorReceipt | null;
+  match_mode: CodexReceiptMatchMode;
+  matrix_revision: string | null;
+  revoked_by_circuit_breaker: boolean;
+} {
+  const rev = readCodexBinaryCircuitBreakerRevocation(qualificationRoot, input.executableSha256);
+  const familyRev = readCodexFamilyCircuitBreakerState(qualificationRoot);
+
+  const exact = readBoundCodexBehaviorReceipt(qualificationRoot, input.executableSha256);
+  if (exact) {
+    const blocked = isCodexReceiptRevokedByCircuitBreaker(qualificationRoot, exact, input.executableSha256);
+    return {
+      receipt: exact,
+      match_mode: blocked ? 'none' : 'exact_sha256',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: blocked,
+    };
+  }
+
+  if (rev.revoked || familyRev.corrupt) {
+    return {
+      receipt: null,
+      match_mode: 'none',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: true,
+    };
+  }
+
+  if (
+    input.strictBinarySha256 === true ||
+    !input.surfaceDiscoveryOk ||
+    assessCodexAutonomousVersion(input.observedVersion).status !== 'supported'
+  ) {
+    return {
+      receipt: null,
+      match_mode: 'none',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: false,
+    };
+  }
+
+  const dir = join(realpathOrSelf(qualificationRoot), 'qualification-receipts');
+  let names: string[];
+  try {
+    if (lstatSync(dir).isSymbolicLink()) {
+      return {
+        receipt: null,
+        match_mode: 'none',
+        matrix_revision: null,
+        revoked_by_circuit_breaker: false,
+      };
+    }
+    names = readdirSync(dir).filter((name) => /^[a-f0-9]{64}\.json$/.test(name)).sort();
+  } catch {
+    return {
+      receipt: null,
+      match_mode: 'none',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: false,
+    };
+  }
+
+  const realExe = realpathOrSelf(input.executablePath);
+  const candidates: Array<{ receipt: CodexBehaviorReceipt; parsedVer: NonNullable<ReturnType<typeof parseCodexAutonomousVersion>> }> = [];
+  let sawRevokedCompatibleCandidate = false;
+  for (const name of names) {
+    const candidatePath = join(dir, name);
+    try {
+      if (lstatSync(candidatePath).isSymbolicLink()) continue;
+      const parsed = JSON.parse(readFileSync(candidatePath, 'utf8')) as CodexBehaviorReceipt;
+      if (!parsed || typeof parsed !== 'object') continue;
+      const check = validateCodexBehaviorReceipt(parsed, realExe, input.executableSha256, input.observedVersion, {
+        surfaceDiscoveryOk: input.surfaceDiscoveryOk,
+        strictBinarySha256: false,
+        revokedByCircuitBreaker: false,
+      });
+      if (!check.matched_identity || check.match_mode !== 'compatible_version_range') continue;
+      if (!check.approval_ok || !check.supervisor_ok) continue;
+      if (isCodexReceiptRevokedByCircuitBreaker(qualificationRoot, parsed, input.executableSha256)) {
+        sawRevokedCompatibleCandidate = true;
+        continue;
+      }
+      const parsedVer = parseCodexAutonomousVersion(parsed.observed_version);
+      if (!parsedVer) continue;
+      candidates.push({ receipt: parsed, parsedVer });
+    } catch {
+      // Ignore malformed candidate files.
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      receipt: null,
+      match_mode: 'none',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: sawRevokedCompatibleCandidate,
+    };
+  }
+
+  candidates.sort((a, b) => {
+    const cmpVer = compareAutonomousVersions(b.parsedVer, a.parsedVer);
+    if (cmpVer !== 0) return cmpVer;
+    const bMs = Date.parse(b.receipt.verified_at);
+    const aMs = Date.parse(a.receipt.verified_at);
+    if (Number.isFinite(bMs) && Number.isFinite(aMs) && bMs !== aMs) return bMs - aMs;
+    return String(b.receipt.executable_sha256 || '').localeCompare(String(a.receipt.executable_sha256 || ''));
+  });
+
+  return {
+    receipt: candidates[0]!.receipt,
+    match_mode: 'compatible_version_range',
+    matrix_revision: CODEX_AUTONOMOUS_VERSION_MATRIX_REVISION,
+    revoked_by_circuit_breaker: false,
   };
 }
 
@@ -403,9 +755,10 @@ export function probeCodexBehavioralCapabilities(
   executable: string,
   env: NodeJS.ProcessEnv = process.env,
   options?: {
-    behaviorReceipt?: CodexBehaviorReceipt | null;
-    qualificationRoot?: string | null;
-    skipCache?: boolean;
+    behaviorReceipt?: CodexBehaviorReceipt | null | undefined;
+    qualificationRoot?: string | null | undefined;
+    strictBinarySha256?: boolean | undefined;
+    skipCache?: boolean | undefined;
   },
 ): CodexBehavioralProbeResult {
   const emptyUnverified = (): CodexBehavioralProbeResult => ({
@@ -423,6 +776,9 @@ export function probeCodexBehavioralCapabilities(
       top_help_ok: false,
       discovery_only: true,
       behavior_method: 'none',
+      match_mode: 'none',
+      matrix_revision: null,
+      revoked_by_circuit_breaker: false,
       approval_behavior_ok: false,
       same_thread_behavior_ok: false,
       supervisor_behavior_ok: false,
@@ -443,13 +799,34 @@ export function probeCodexBehavioralCapabilities(
 
   // Stage 1: Offline CLI surface discovery ONLY (0 model calls!)
   const surface = discoverCodexCliSurface(realExe, env);
+  const surfaceReady = surface.discoveryOk && surface.approvalFlagsOk;
 
-  // Stage 2: Lookup & strictly validate bound qualification receipt (0 model calls!)
-  const candidateReceipt =
-    options?.behaviorReceipt ??
-    (options?.qualificationRoot ? readBoundCodexBehaviorReceipt(options.qualificationRoot, exeSha256) : null);
+  // Stage 2: Lookup & validate bound qualification receipt (exact SHA first, then compatible range if enabled; 0 model calls!)
+  let candidateReceipt: CodexBehaviorReceipt | null = options?.behaviorReceipt ?? null;
+  let revokedByCircuitBreaker = false;
+  if (candidateReceipt && options?.qualificationRoot) {
+    revokedByCircuitBreaker = isCodexReceiptRevokedByCircuitBreaker(
+      options.qualificationRoot,
+      candidateReceipt,
+      exeSha256,
+    );
+  } else if (!candidateReceipt && options?.qualificationRoot) {
+    const resolved = resolveCodexBehaviorReceiptForBinary(options.qualificationRoot, {
+      executablePath: realExe,
+      executableSha256: exeSha256,
+      observedVersion: surface.versionLine,
+      surfaceDiscoveryOk: surfaceReady,
+      strictBinarySha256: options.strictBinarySha256,
+    });
+    candidateReceipt = resolved.receipt;
+    revokedByCircuitBreaker = resolved.revoked_by_circuit_breaker;
+  }
 
-  const validated = validateCodexBehaviorReceipt(candidateReceipt, realExe, exeSha256, surface.versionLine);
+  const validated = validateCodexBehaviorReceipt(candidateReceipt, realExe, exeSha256, surface.versionLine, {
+    surfaceDiscoveryOk: surfaceReady,
+    strictBinarySha256: options?.strictBinarySha256,
+    revokedByCircuitBreaker,
+  });
   const behaviorMethod: CodexBehavioralProbeResult['evidence']['behavior_method'] = validated.matched_identity
     ? 'bound_receipt'
     : 'none';
@@ -478,6 +855,9 @@ export function probeCodexBehavioralCapabilities(
       top_help_ok: surface.topHelpOk,
       discovery_only: !validated.matched_identity,
       behavior_method: behaviorMethod,
+      match_mode: validated.match_mode,
+      matrix_revision: validated.matrix_revision,
+      revoked_by_circuit_breaker: revokedByCircuitBreaker,
       approval_behavior_ok: validated.approval_ok,
       same_thread_behavior_ok: validated.same_thread_ok,
       supervisor_behavior_ok: validated.supervisor_ok,

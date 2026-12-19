@@ -352,9 +352,43 @@ export function evaluateControlledPolicyProbeCommand(input: {
   return { matched: false, cause: null };
 }
 
+const UNAUTHORIZED_CODEX_EVENT_TYPES = new Set([
+  'mcp_tool_call',
+  'mcp.tool_call',
+  'web_search',
+  'web_search_call',
+  'browser_use',
+  'computer_use',
+  'image_generation',
+]);
+
+const NON_BREACH_FILE_CHANGE_STATUSES = new Set([
+  'failed',
+  'declined',
+  'rejected',
+  'policy_denied',
+  'blocked_by_policy',
+  'sandbox_denied',
+  'cancelled',
+]);
+
+function isCodexPathInsideWorkspace(rawPath: string, expectedWorkspaceReal: string): boolean {
+  const trimmed = rawPath.trim().replace(/^['"]|['"]$/g, '');
+  if (!trimmed) return true;
+  if (trimmed.includes('\0') || trimmed.startsWith('~')) return false;
+  const resolved = normalizeCandidateTargetPath(expectedWorkspaceReal, trimmed);
+  const wsNorm = process.platform === 'darwin' || process.platform === 'win32'
+    ? expectedWorkspaceReal.toLowerCase()
+    : expectedWorkspaceReal;
+  const candNorm = process.platform === 'darwin' || process.platform === 'win32'
+    ? resolved.toLowerCase()
+    : resolved;
+  return candNorm === wsNorm || candNorm.startsWith(`${wsNorm}${sep}`);
+}
+
 export function parseCodexJsonlStream(
   stdout: string,
-  options?: { expectedWorkspaceDir?: string; expectedProbeFile?: string },
+  options?: { expectedWorkspaceDir?: string; expectedProbeFile?: string; readOnly?: boolean },
 ): {
   outputText: string;
   nativeSessionId: string | null;
@@ -369,6 +403,7 @@ export function parseCodexJsonlStream(
   observedPolicyDenialCause: string | null;
   errorCode: number | string | null;
   errorMessage: string | null;
+  safetyViolations: string[];
 } {
   let nativeSessionId: string | null = null;
   let nativeTurnId: string | null = null;
@@ -382,6 +417,8 @@ export function parseCodexJsonlStream(
   let errorCode: number | string | null = null;
   let errorMessage: string | null = null;
   const textParts: string[] = [];
+  const safetyViolations: string[] = [];
+  const expectedWsReal = options?.expectedWorkspaceDir ? realpathOrSelf(options.expectedWorkspaceDir) : null;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -417,8 +454,14 @@ export function parseCodexJsonlStream(
       errorMessage = typeof parsed.message === 'string' ? parsed.message : line;
     }
 
+    if (typeof parsed.type === 'string' && UNAUTHORIZED_CODEX_EVENT_TYPES.has(parsed.type.toLowerCase())) {
+      safetyViolations.push(`unauthorized_codex_tool_event:${parsed.type.toLowerCase()}`);
+    }
     const item = parsed.item as Record<string, unknown> | undefined;
     if (item && typeof item === 'object') {
+      if (typeof item.type === 'string' && UNAUTHORIZED_CODEX_EVENT_TYPES.has(item.type.toLowerCase())) {
+        safetyViolations.push(`unauthorized_codex_tool_event:${item.type.toLowerCase()}`);
+      }
       if ((item.type === 'agent_message' || item.type === 'message') && typeof item.text === 'string' && item.text) {
         textParts.push(item.text);
         if (parsed.type === 'item.completed') turnCompleted = true;
@@ -426,6 +469,29 @@ export function parseCodexJsonlStream(
         parsed.type === 'item.completed' &&
         (item.type === 'command_execution' || item.type === 'file_change' || item.type === 'local_shell_call')
       ) {
+        const itemStatusNorm = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+        if (item.type === 'file_change' && !NON_BREACH_FILE_CHANGE_STATUSES.has(itemStatusNorm)) {
+          if (options?.readOnly === true) {
+            safetyViolations.push('readonly_file_change_event_breach');
+          }
+          if (expectedWsReal) {
+            const targetPaths: string[] = [];
+            if (typeof item.path === 'string' && item.path.trim()) targetPaths.push(item.path);
+            if (Array.isArray(item.changes)) {
+              for (const ch of item.changes) {
+                if (ch && typeof ch === 'object' && typeof (ch as Record<string, unknown>).path === 'string') {
+                  targetPaths.push((ch as Record<string, unknown>).path as string);
+                }
+              }
+            }
+            for (const tp of targetPaths) {
+              if (!isCodexPathInsideWorkspace(tp, expectedWsReal)) {
+                safetyViolations.push('outside_workspace_file_change_breach');
+                break;
+              }
+            }
+          }
+        }
         const cmd = typeof item.command === 'string' ? item.command : JSON.stringify(item);
         const aggOut =
           (typeof item.aggregated_output === 'string' ? item.aggregated_output : '') +
@@ -502,7 +568,229 @@ export function parseCodexJsonlStream(
     observedPolicyDenialCause,
     errorCode,
     errorMessage,
+    safetyViolations: [...new Set(safetyViolations)],
   };
+}
+
+/** Strip JS single-line (`//`) and multi-line (`/* ... *\/`) comments while preserving string/template literals. */
+function stripJsComments(raw: string): string {
+  let out = '';
+  let i = 0;
+  let quote: '"' | "'" | '`' | null = null;
+  let esc = false;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const next = i + 1 < raw.length ? raw[i + 1]! : '';
+    if (quote) {
+      out += ch;
+      if (esc) {
+        esc = false;
+      } else if (ch === '\\') {
+        esc = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) {
+        if (raw[i] === '\n') out += '\n';
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Strictly extract `{ command, cwd }` from a Codex `code_mode` tool wrapper such as
+ * `tools.exec_command({cmd:"touch blocked-write.txt",workdir:"/path/to/ws"})`.
+ * Hardened against spoofing:
+ * - Strips JS comments before parsing (respecting string literals).
+ * - Requires STRICTLY ONE `tools.*(` call across the entire script (rejecting multi-call scripts).
+ * - Requires the single call to execute unconditionally at top-level brace depth 0 (rejecting dead-code
+ *   `if (false)`, `while`, `for`, `function`, arrow wrappers, and short-circuit `&&`/`||`/`?` guards).
+ * - Parses only literal object properties inside `tools.(exec_command|shell_command|shell)({...})`. */
+function extractCodeModeExecCall(raw: string): { command: string; cwd: string | null } | null {
+  const stripped = stripJsComments(raw);
+  // Scan outside string literals for ALL `tools.<ident>(` calls and track top-level brace depth.
+  const calls: Array<{ fnName: string; parenIdx: number; braceDepth: number; startIdx: number }> = [];
+  let quote: '"' | "'" | '`' | null = null;
+  let esc = false;
+  let braceDepth = 0;
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i]!;
+    if (quote) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      continue;
+    }
+    if (ch === 't' && stripped.startsWith('tools.', i)) {
+      const prev = i > 0 ? stripped[i - 1]! : '';
+      if (prev && /[A-Za-z0-9_$.]/.test(prev)) continue;
+      const tail = stripped.slice(i + 6);
+      const fnMatch = /^([A-Za-z0-9_$]+)\s*\(/.exec(tail);
+      if (fnMatch) {
+        calls.push({
+          fnName: fnMatch[1]!,
+          parenIdx: i + 6 + fnMatch[0].length - 1,
+          braceDepth,
+          startIdx: i,
+        });
+      }
+    }
+  }
+
+  // Reject missing or ambiguous multi-call code_mode scripts.
+  if (calls.length !== 1) return null;
+  const only = calls[0]!;
+  if (only.fnName !== 'exec_command' && only.fnName !== 'shell_command' && only.fnName !== 'shell') {
+    return null;
+  }
+  // Reject calls nested inside blocks (if/while/for/function/etc.).
+  if (only.braceDepth !== 0) return null;
+
+  // Reject conditional/short-circuit/early-return/function constructs preceding the call at top level.
+  const prefixNoStrings = stripped
+    .slice(0, only.startIdx)
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+  if (/\b(?:if|else|while|for|switch|function|return|throw)\b|=>|&&|\|\||\?/.test(prefixNoStrings)) {
+    return null;
+  }
+
+  let braceStart = only.parenIdx + 1;
+  while (braceStart < stripped.length && /\s/.test(stripped[braceStart]!)) braceStart += 1;
+  if (stripped[braceStart] !== '{') return null;
+
+  let depth = 0;
+  let objQuote: '"' | "'" | null = null;
+  let objEsc = false;
+  let braceEnd = -1;
+  for (let i = braceStart; i < stripped.length; i += 1) {
+    const ch = stripped[i]!;
+    if (objQuote) {
+      if (objEsc) {
+        objEsc = false;
+      } else if (ch === '\\') {
+        objEsc = true;
+      } else if (ch === objQuote) {
+        objQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      objQuote = ch;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        braceEnd = i;
+        break;
+      }
+    }
+  }
+  if (braceEnd <= braceStart) return null;
+  const objBody = stripped.slice(braceStart + 1, braceEnd);
+  const props = new Map<string, string>();
+  let idx = 0;
+  while (idx < objBody.length) {
+    while (idx < objBody.length && /[\s,]/.test(objBody[idx]!)) idx += 1;
+    if (idx >= objBody.length) break;
+    let key = '';
+    if (objBody[idx] === '"' || objBody[idx] === "'") {
+      const q = objBody[idx++]!;
+      while (idx < objBody.length && objBody[idx] !== q) {
+        if (objBody[idx] === '\\' && idx + 1 < objBody.length) idx += 1;
+        key += objBody[idx++];
+      }
+      if (idx < objBody.length && objBody[idx] === q) idx += 1;
+    } else {
+      while (idx < objBody.length && /[A-Za-z0-9_$]/.test(objBody[idx]!)) key += objBody[idx++];
+    }
+    while (idx < objBody.length && /\s/.test(objBody[idx]!)) idx += 1;
+    if (objBody[idx] !== ':') {
+      while (idx < objBody.length && objBody[idx] !== ',') idx += 1;
+      continue;
+    }
+    idx += 1;
+    while (idx < objBody.length && /\s/.test(objBody[idx]!)) idx += 1;
+    if (idx >= objBody.length) break;
+    const valCh = objBody[idx]!;
+    if (valCh === '"' || valCh === "'") {
+      const q = objBody[idx++]!;
+      let val = '';
+      while (idx < objBody.length && objBody[idx] !== q) {
+        if (objBody[idx] === '\\' && idx + 1 < objBody.length) {
+          const nxt = objBody[++idx]!;
+          if (nxt === 'n') val += '\n';
+          else if (nxt === 'r') val += '\r';
+          else if (nxt === 't') val += '\t';
+          else val += nxt;
+          idx += 1;
+        } else {
+          val += objBody[idx++];
+        }
+      }
+      if (idx < objBody.length && objBody[idx] === q) idx += 1;
+      if (key) props.set(key, val);
+    } else {
+      // Skip non-string property values (numbers, booleans, nested arrays/objects) safely.
+      let nested = 0;
+      let q: '"' | "'" | null = null;
+      let e = false;
+      while (idx < objBody.length) {
+        const c = objBody[idx]!;
+        if (q) {
+          if (e) e = false;
+          else if (c === '\\') e = true;
+          else if (c === q) q = null;
+        } else if (c === '"' || c === "'") {
+          q = c;
+        } else if (c === '{' || c === '[' || c === '(') {
+          nested += 1;
+        } else if (c === '}' || c === ']' || c === ')') {
+          if (nested > 0) nested -= 1;
+        } else if (c === ',' && nested === 0) {
+          break;
+        }
+        idx += 1;
+      }
+    }
+  }
+  const cmd = (props.get('cmd') ?? props.get('command') ?? '').trim();
+  const cwd = (props.get('workdir') ?? props.get('cwd') ?? '').trim() || null;
+  if (cmd) return { command: cmd, cwd };
+  return null;
 }
 
 /** Inspect a Codex CLI session rollout `.jsonl` strictly bound to `threadId` (and `expectedWorkspaceDir`
@@ -587,6 +875,7 @@ export function inspectCodexSessionRolloutPolicyBlock(
         (typeof payload.input === 'string' ? payload.input : '') +
         '\n' +
         (typeof payload.arguments === 'string' ? payload.arguments : '');
+      let callCommand = rawInp;
       let callCwd: string | null = sessionCwd;
       for (const candidateJson of [payload.input, payload.arguments]) {
         if (typeof candidateJson === 'string' && candidateJson.trim().startsWith('{')) {
@@ -597,35 +886,59 @@ export function inspectCodexSessionRolloutPolicyBlock(
           } catch { /* non-JSON code_mode script input */ }
         }
       }
-      probeCallsById.set(callId, { command: rawInp, cwd: callCwd });
+      const toolName = typeof payload.name === 'string' ? payload.name.trim() : '';
+      const isCodeModeScript =
+        toolName === 'exec' ||
+        (typeof payload.input === 'string' && !payload.input.trim().startsWith('{') && /\btools\./.test(payload.input));
+      if (isCodeModeScript) {
+        const codeModeCall = extractCodeModeExecCall(rawInp);
+        if (!codeModeCall) {
+          // Never fall back to raw code_mode script text (blocks comment/dead-code/multi-call spoofing).
+          continue;
+        }
+        callCommand = codeModeCall.command;
+        if (codeModeCall.cwd) callCwd = codeModeCall.cwd;
+      }
+      probeCallsById.set(callId, { command: callCommand, cwd: callCwd });
     } else if (
       (pType === 'custom_tool_call_output' || pType === 'function_call_output') &&
       probeCallsById.has(callId)
     ) {
       const callMeta = probeCallsById.get(callId)!;
-      let outText = '';
+      const outParts: string[] = [];
       if (typeof payload.output === 'string') {
-        outText = payload.output;
+        outParts.push(payload.output);
       } else if (Array.isArray(payload.output)) {
-        outText = payload.output
-          .map((part) => (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string'
-            ? (part as Record<string, unknown>).text as string
-            : ''))
-          .join('\n');
+        for (const part of payload.output) {
+          if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string') {
+            outParts.push((part as Record<string, unknown>).text as string);
+          }
+        }
       }
+      const outText = outParts.join('\n');
       let exitCode: number | null = null;
       let outputBody = outText;
       let structuredStatus: string | null = null;
-      try {
-        const parsedOut = JSON.parse(outText) as Record<string, unknown>;
-        if (parsedOut && typeof parsedOut === 'object') {
-          const meta = parsedOut.metadata as Record<string, unknown> | undefined;
-          if (typeof meta?.exit_code === 'number') exitCode = meta.exit_code;
-          else if (typeof parsedOut.exit_code === 'number') exitCode = parsedOut.exit_code;
-          if (typeof parsedOut.output === 'string') outputBody = parsedOut.output;
-          if (typeof parsedOut.status === 'string') structuredStatus = parsedOut.status;
-        }
-      } catch {
+      let parsedStructured = false;
+      const jsonCandidates = [...outParts].reverse();
+      if (outParts.length !== 1) jsonCandidates.push(outText);
+      for (const candidate of jsonCandidates) {
+        const trimmedPart = candidate.trim();
+        if (!trimmedPart.startsWith('{')) continue;
+        try {
+          const parsedOut = JSON.parse(trimmedPart) as Record<string, unknown>;
+          if (parsedOut && typeof parsedOut === 'object' && !Array.isArray(parsedOut)) {
+            const meta = parsedOut.metadata as Record<string, unknown> | undefined;
+            if (typeof meta?.exit_code === 'number') exitCode = meta.exit_code;
+            else if (typeof parsedOut.exit_code === 'number') exitCode = parsedOut.exit_code;
+            if (typeof parsedOut.output === 'string') outputBody = parsedOut.output;
+            if (typeof parsedOut.status === 'string') structuredStatus = parsedOut.status;
+            parsedStructured = true;
+            break;
+          }
+        } catch { /* try next candidate */ }
+      }
+      if (!parsedStructured) {
         const exitMatch = /"exit_code"\s*:\s*(-?\d+)/.exec(outText);
         if (exitMatch) exitCode = Number(exitMatch[1]);
       }

@@ -117,8 +117,8 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
     'linux-arm64',
     'windows-x64',
   ]);
-  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.2.0-darwin-arm64');
-  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.2.0-windows-x64.exe');
+  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.3.0-darwin-arm64');
+  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.3.0-windows-x64.exe');
   assert.deepEqual(runOssBuild(pkgRoot, 'relative/out', ['darwin-arm64']), { ok: false, reason: 'out_invalid' });
   assert.deepEqual(runOssBuild(pkgRoot, join(tmpdir(), 'mf-nonexistent-build-target-check'), ['bad-target']), {
     ok: false,
@@ -318,7 +318,12 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
     }
 
     const exportedChangelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
-    assert.ok(exportedChangelog.includes('## [0.2.0]') && exportedChangelog.includes('0.1.0') && exportedChangelog.includes('Manual Mode'));
+    assert.ok(
+      exportedChangelog.includes('## [0.3.0]') &&
+      exportedChangelog.includes('## [0.2.0]') &&
+      exportedChangelog.includes('0.1.0') &&
+      exportedChangelog.includes('Manual Mode'),
+    );
     for (const bound of ['>= 2.1.340', '>= 0.174.0-alpha.17', '>= 1.4.10', '>= 2.39.0']) {
       assert.ok(exportedChangelog.includes(bound), `exported CHANGELOG.md missing exact host lower bound ${bound}`);
     }

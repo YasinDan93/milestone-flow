@@ -216,7 +216,7 @@ jobs:
         run: npm run verify:export
 
       - name: Windows-native acceptance suites (Node.js)
-        run: node --test test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs
+        run: node --test test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs test/acceptance/m2-standalone-console.test.mjs
 
       - name: Windows-portable container and WSL2 isolation tests (Bun)
         if: matrix.node-version == '24'

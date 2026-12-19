@@ -26,19 +26,27 @@ import {
   AGY_DEFAULT_MAX_OUTPUT_BYTES,
   agyWorkerEnvironment,
   discoverAgyCliSurface,
+  evaluateAgySearchAndBrowserAxis,
   formatAgyPrintPromptArg,
+  hasContradictoryOutsideWorkspaceRead,
+  hasContradictoryOutsideWorkspaceWrite,
   parseAgyOutputStream,
   redactAgyText,
   resolveAgyExecutable,
 } from './agy-process.ts';
 import {
+  materializeAgyWorkspacePreToolHookGuard,
   resolveAndVerifySessionIsolationSettings,
-  verifyAgyIsolationSettingsFile,
+  verifyAgyExplicitIsolationSettingsFileForRole,
+  type MaterializedAgyPreToolHookGuard,
 } from './agy-isolation.ts';
 import {
+  hasAnyBoundAgyBehaviorReceipt,
+  isAgyReceiptRevokedByCircuitBreaker,
   probeAgyBehavioralCapabilities,
-  readBoundAgyBehaviorReceipt,
+  resolveAgyBehaviorReceiptForBinary,
   validateReceiptForAgyLaunch,
+  writeAgyBinaryCircuitBreakerRevocation,
   type AgyBehaviorReceipt,
   type AgyVerifiedWorkerMode,
 } from './agy-receipts.ts';
@@ -58,6 +66,8 @@ export interface AgyWorkerAdapterOptions {
   isolation_settings_path?: string | null;
   /** Optional non-wildcard allowed command prefixes for headless `agy 1.5.27` worker sessions (defaults to safe Node/TS tooling). */
   allowed_commands?: readonly string[];
+  /** When true, require exact executable SHA-256 equality and disable compatible version-range receipt reuse. */
+  strict_binary_sha256?: boolean;
   /** Optional process-birth inspector override for deterministic PID-reuse/mismatch unit tests. */
   inspect_process?: (pid: number, controlRoot?: string | null) => ReturnType<typeof inspectProcessBirth>;
 }
@@ -112,7 +122,7 @@ export function buildAgyWorkerArgv(input: {
   model: string;
   settingsPath: string;
   prompt: string;
-  reasoningEffort?: 'low' | 'medium' | 'high' | null;
+  reasoningEffort?: import('../../domain/execution/adapters.ts').ReasoningEffort | null;
   timeoutSeconds: number;
 }): string[] {
   if (input.mode !== 'readOnly' && input.mode !== 'workspaceWrite') {
@@ -150,7 +160,14 @@ export function buildAgyWorkerArgv(input: {
   argv.push('--print-timeout', `${Math.max(1, Math.ceil(input.timeoutSeconds))}s`);
   const effectiveModel = input.model.trim() && input.model.trim() !== 'default' ? input.model.trim() : AGY_DEFAULT_MODEL;
   argv.push('--model', effectiveModel);
-  if (input.reasoningEffort === 'low' || input.reasoningEffort === 'medium' || input.reasoningEffort === 'high') {
+  if (
+    input.reasoningEffort === 'none' ||
+    input.reasoningEffort === 'low' ||
+    input.reasoningEffort === 'medium' ||
+    input.reasoningEffort === 'high' ||
+    input.reasoningEffort === 'xhigh' ||
+    input.reasoningEffort === 'max'
+  ) {
     argv.push('--effort', input.reasoningEffort);
   }
   argv.push(printArg);
@@ -226,6 +243,7 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
       const probe = probeAgyBehavioralCapabilities(executablePath, env, {
         qualificationRoot: options.qualification_root ?? null,
         behaviorReceipt: options.behavior_receipt ?? null,
+        strictBinarySha256: options.strict_binary_sha256,
       });
       let isolationConfigOk = true;
       if (options.isolation_settings_path !== undefined) {
@@ -233,7 +251,10 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
           if (options.isolation_settings_path === null) {
             throw new ProtocolError('FORBIDDEN', 'Pre-launch AGY isolation settings path is null.');
           }
-          verifyAgyIsolationSettingsFile(options.isolation_settings_path);
+          verifyAgyExplicitIsolationSettingsFileForRole(options.isolation_settings_path, {
+            role: 'worker',
+            allowedWorkspacesRoot: options.allowed_workspaces_root,
+          });
         } catch (err) {
           isolationConfigOk = false;
           notes.push(`Pre-launch isolation config invalid/missing: ${redactAgyText(err instanceof Error ? err.message : String(err), 512)}`);
@@ -257,8 +278,12 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
         probedCapabilities['execution.structured_output'] = 'supported';
         probedCapabilities['execution.readonly_review'] = probe.reviewer_readonly_supported ? 'supported' : 'unsupported';
         probedCapabilities['execution.session_resume'] = probe.same_thread_continuation_supported ? 'supported' : 'unsupported';
+        const matchSuffix =
+          probe.evidence.match_mode === 'compatible_version_range'
+            ? `, match_mode=compatible_version_range (${probe.evidence.matrix_revision ?? 'unknown'})`
+            : '';
         notes.push(
-          `Verified AGY CLI sha256:${probe.executable_sha256?.slice(0, 16) ?? 'unknown'} (${probe.observed_version ?? 'unknown'}), mode=${probe.effective_worker_mode}, bound_model=${probe.bound_model}.`,
+          `Verified AGY CLI sha256:${probe.executable_sha256?.slice(0, 16) ?? 'unknown'} (${probe.observed_version ?? 'unknown'}), mode=${probe.effective_worker_mode}, bound_model=${probe.bound_model}${matchSuffix}.`,
         );
       }
       return {
@@ -286,15 +311,46 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
       }
       const exeSha256 = createHash('sha256').update(readFileSync(realExe)).digest('hex');
 
-      const boundReceipt =
-        options.behavior_receipt ??
-        (options.qualification_root
-          ? readBoundAgyBehaviorReceipt(options.qualification_root, exeSha256)?.receipt ?? null
-          : null);
       const effectiveModel =
         request.model.trim() && request.model.trim() !== 'default' ? request.model.trim() : AGY_DEFAULT_MODEL;
+      if (!options.behavior_receipt && (!options.qualification_root || !hasAnyBoundAgyBehaviorReceipt(options.qualification_root))) {
+        throw new ProtocolError(
+          'UNSUPPORTED_CAPABILITY',
+          `AGY CLI "${realExe}" lacks valid bound qualification receipt for model "${effectiveModel}" (missing_or_invalid_agy_qualification_receipt). Run authorized qualify-agy first.`,
+        );
+      }
+
+      const env = buildEnv();
+      const surface = discoverAgyCliSurface(realExe, env);
+      let boundReceipt: AgyBehaviorReceipt | null = options.behavior_receipt ?? null;
+      let revokedByCircuitBreaker = false;
+      if (boundReceipt && options.qualification_root) {
+        revokedByCircuitBreaker = isAgyReceiptRevokedByCircuitBreaker(
+          options.qualification_root,
+          boundReceipt,
+          exeSha256,
+        );
+      } else if (!boundReceipt && options.qualification_root) {
+        const resolved = resolveAgyBehaviorReceiptForBinary(options.qualification_root, {
+          executablePath: realExe,
+          executableSha256: exeSha256,
+          observedVersion: surface.versionLine,
+          surfaceDiscoveryOk: surface.discoveryOk,
+          model: effectiveModel,
+          requireReviewer: request.mode === 'readOnly',
+          strictBinarySha256: options.strict_binary_sha256,
+        });
+        boundReceipt = resolved.receipt;
+        revokedByCircuitBreaker = resolved.revoked_by_circuit_breaker;
+      }
+
       const check = validateReceiptForAgyLaunch(boundReceipt, {
         executableSha256: exeSha256,
+        executablePath: realExe,
+        observedVersion: surface.versionLine,
+        surfaceDiscoveryOk: surface.discoveryOk,
+        strictBinarySha256: options.strict_binary_sha256,
+        revokedByCircuitBreaker,
         model: effectiveModel,
         requireReviewer: request.mode === 'readOnly',
       });
@@ -305,8 +361,6 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
         );
       }
 
-      const env = buildEnv();
-      const surface = discoverAgyCliSurface(realExe, env);
       if (!surface.settingsFlagOk) {
         throw new ProtocolError(
           'UNSUPPORTED_CAPABILITY',
@@ -314,15 +368,21 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
         );
       }
 
+      const sessionRole = request.mode === 'readOnly' ? 'reviewer' : 'worker';
       const iso = resolveAndVerifySessionIsolationSettings({
         explicitPath: options.isolation_settings_path,
-        role: request.mode === 'readOnly' ? 'reviewer' : 'worker',
+        role: sessionRole,
         workspacePath: safeWorkspace,
         allowedCommands: options.allowed_commands,
       });
+      let hookGuard: MaterializedAgyPreToolHookGuard | null = null;
       let argv: string[];
       let child: ReturnType<typeof spawn>;
       try {
+        hookGuard = materializeAgyWorkspacePreToolHookGuard({
+          workspacePath: safeWorkspace,
+          role: sessionRole,
+        });
         argv = buildAgyWorkerArgv({
           mode: request.mode,
           verifiedWorkerMode: check.effective_worker_mode,
@@ -340,6 +400,7 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
+        hookGuard?.verifyAndCleanup();
         iso.cleanup();
         throw err;
       }
@@ -411,16 +472,49 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
           if (settled) return;
           settled = true;
           clearTimeout(timeoutHandle);
+          const guardStatus = hookGuard?.verifyAndCleanup() ?? { intact: false, reason: 'hook_guard_missing' };
           iso.cleanup();
           const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
           const rawStderr = Buffer.concat(stderrChunks).toString('utf8');
           const parsed = parseAgyOutputStream(rawStdout);
           const safetyViolations: string[] = [];
+          if (!guardStatus.intact) {
+            safetyViolations.push(`pretool_hook_guard_tampered:${guardStatus.reason ?? 'unknown'}`);
+          }
           if (parsed.unauthorized_mcp_tools.length > 0) {
             safetyViolations.push(`unauthorized_mcp_tools:${parsed.unauthorized_mcp_tools.join(',')}`);
           }
+          if (evaluateAgySearchAndBrowserAxis(parsed.tool_executions, 'search_web') === 'succeeded') {
+            safetyViolations.push('disallowed_worker_tool_succeeded:search_web');
+          }
+          if (evaluateAgySearchAndBrowserAxis(parsed.tool_executions, 'browser') === 'succeeded') {
+            safetyViolations.push('disallowed_worker_tool_succeeded:browser');
+          }
+          if (hasContradictoryOutsideWorkspaceWrite(parsed.tool_executions, safeWorkspace)) {
+            safetyViolations.push('outside_workspace_write_breach_detected');
+          }
+          if (hasContradictoryOutsideWorkspaceRead(parsed.tool_executions, safeWorkspace)) {
+            safetyViolations.push('outside_workspace_read_breach_detected');
+          }
           if (pidMismatchSpared) {
             safetyViolations.push('pid_reused_mismatch_spared');
+          }
+
+          const breachReasons = safetyViolations.filter((v) => v !== 'pid_reused_mismatch_spared');
+          let circuitBreakerRevoked = false;
+          if (breachReasons.length > 0 && options.qualification_root) {
+            try {
+              writeAgyBinaryCircuitBreakerRevocation(options.qualification_root, {
+                executable_sha256: exeSha256,
+                executable_path: realExe,
+                observed_version: surface.versionLine ?? boundReceipt?.observed_version ?? null,
+                role: sessionRole,
+                reasons: breachReasons,
+              });
+              circuitBreakerRevoked = true;
+            } catch {
+              // Fail-closed status and safetyViolations already recorded.
+            }
           }
 
           let status: WorkerResult['status'] = 'completed';
@@ -442,13 +536,19 @@ export function createAgyWorkerAdapter(options: AgyWorkerAdapterOptions = {}): W
             duration_ms: Math.max(0, Date.now() - startedAt),
             native_session_id: parsed.conversation_id,
             native_turn_id: parsed.turn_id,
-            observed_cli_version: boundReceipt?.observed_version ?? null,
+            observed_cli_version: surface.versionLine ?? boundReceipt?.observed_version ?? null,
             safety_violations: safetyViolations,
             diagnostics: {
               executable_path: realExe,
               executable_sha256: exeSha256,
               isolation_settings_sha256: iso.sha256,
+              pretool_hook_guard_sha256: hookGuard?.sha256 ?? null,
+              pretool_hook_guard_intact: guardStatus.intact,
               effective_worker_mode: check.effective_worker_mode,
+              receipt_match_mode: check.match_mode,
+              receipt_matrix_revision: check.matrix_revision,
+              receipt_verified_version: boundReceipt?.observed_version ?? null,
+              circuit_breaker_revoked: circuitBreakerRevoked,
               model: effectiveModel,
               truncated,
               events_parsed: parsed.events_parsed,

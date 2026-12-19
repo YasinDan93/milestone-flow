@@ -8,7 +8,216 @@ import {
   type ProjectProgressView,
 } from '../domain/progress/metrics.ts';
 import type { Locale } from '../locales/messages.ts';
+import {
+  evaluatePlanBilingualCompleteness,
+  type LocalizedCardEntry,
+  type LocalizedTitleEntry,
+  type PlanContentLocale,
+} from './autonomous-runner-plan.ts';
 import { buildMilestoneCloseout } from './closeout.ts';
+
+export interface LocalizedReviewBundleEntry {
+  summary: string;
+  findings: Array<{ title: string; detail: string }>;
+}
+
+export interface AtomicPlanLocalizationResolution {
+  active_language: Locale;
+  available_languages: Locale[];
+  bilingual_complete: boolean;
+  missing_fields: string[];
+  bundle_id: string | null;
+  bundle_digest: string | null;
+  milestone_title: string | null;
+  package_titles: Map<string, string>;
+  cards: Map<string, LocalizedCardEntry>;
+  reviews: Map<string, LocalizedReviewBundleEntry>;
+}
+
+interface ParsedDeliveryPlanLike {
+  kind?: string;
+  milestone_id?: string;
+  title?: string;
+  plan_digest?: string;
+  design_content_languages?: string[];
+  localized?: Partial<Record<string, LocalizedTitleEntry>>;
+  packages?: string[];
+  package_specs?: Array<{
+    package_id?: string;
+    title?: string;
+    localized?: Partial<Record<string, LocalizedTitleEntry>>;
+  }>;
+  cards?: Array<{
+    card_id?: string;
+    step_id?: string;
+    package_id?: string;
+    title?: string;
+    initial_prompt?: string;
+    review_prompt?: string;
+    localized?: Partial<Record<string, LocalizedCardEntry>>;
+  }>;
+}
+
+interface StoredPlanBilingualBody {
+  milestone?: { title?: string };
+  packages?: Record<string, { title?: string }>;
+  cards?: Record<string, { title?: string; initial_prompt?: string; review_prompt?: string }>;
+  reviews?: Record<string, { summary?: string; findings?: Array<{ title?: string; detail?: string }> }>;
+}
+
+function mergePlanWithSidecarBundle(
+  plan: ParsedDeliveryPlanLike,
+  locale: PlanContentLocale,
+  bundleBody: StoredPlanBilingualBody,
+): ParsedDeliveryPlanLike {
+  return {
+    ...plan,
+    localized: {
+      ...(plan.localized ?? {}),
+      ...(bundleBody.milestone?.title ? { [locale]: { title: bundleBody.milestone.title } } : {}),
+    },
+    package_specs: (plan.package_specs ?? []).map((ps) => {
+      const pid = ps.package_id ?? '';
+      const locTitle = pid ? bundleBody.packages?.[pid]?.title : undefined;
+      return {
+        ...ps,
+        ...(locTitle
+          ? { localized: { ...(ps.localized ?? {}), [locale]: { title: locTitle } } }
+          : {}),
+      };
+    }),
+    cards: (plan.cards ?? []).map((c) => {
+      const cid = c.card_id ?? '';
+      const locCard = cid ? bundleBody.cards?.[cid] : undefined;
+      return {
+        ...c,
+        ...(locCard
+          ? {
+              localized: {
+                ...(c.localized ?? {}),
+                [locale]: {
+                  title: locCard.title ?? '',
+                  initial_prompt: locCard.initial_prompt ?? '',
+                  ...(locCard.review_prompt ? { review_prompt: locCard.review_prompt } : {}),
+                },
+              },
+            }
+          : {}),
+      };
+    }),
+  };
+}
+
+/** Resolve atomic bilingual content for a delivery plan run.
+ * STRICT ATOMICITY: a non-English language is applied ONLY if English baseline AND EVERY
+ * milestone, package, and card field (title, initial_prompt, and review_prompt when present)
+ * are 100% present and non-empty. Partial translations are NEVER applied! */
+export function resolveAtomicPlanLocalization(
+  project_db: Database.Database,
+  runId: string | undefined,
+  plan: ParsedDeliveryPlanLike,
+  designLanguage: Locale,
+): AtomicPlanLocalizationResolution {
+  const available: Locale[] = [];
+  const enCheck = evaluatePlanBilingualCompleteness(plan, ['en']);
+  if (enCheck.complete_languages.includes('en')) available.push('en');
+
+  let effectivePlan: ParsedDeliveryPlanLike = plan;
+  let matchedBundleId: string | null = null;
+  let matchedBundleDigest: string | null = typeof plan.plan_digest === 'string' ? plan.plan_digest : null;
+  const sidecarReviews = new Map<string, LocalizedReviewBundleEntry>();
+
+  const loadSidecarRow = (): { bundle_id: string; bundle_digest: string; parsed: StoredPlanBilingualBody } | null => {
+    if (!runId || typeof plan.plan_digest !== 'string' || !tableExists(project_db, 'plan_bilingual_bundles')) return null;
+    const row = project_db
+      .prepare(
+        `SELECT bundle_id, bundle_digest, body_json
+         FROM plan_bilingual_bundles
+         WHERE run_id=? AND plan_digest=? AND locale='zh-CN'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(runId, plan.plan_digest) as { bundle_id: string; bundle_digest: string; body_json: string } | undefined;
+    if (!row) return null;
+    try {
+      return { bundle_id: row.bundle_id, bundle_digest: row.bundle_digest, parsed: JSON.parse(row.body_json) as StoredPlanBilingualBody };
+    } catch {
+      return null;
+    }
+  };
+
+  const extractSidecarReviews = (parsed: StoredPlanBilingualBody): void => {
+    if (!parsed.reviews || typeof parsed.reviews !== 'object') return;
+    for (const [revId, entry] of Object.entries(parsed.reviews)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+      const findings = Array.isArray(entry.findings)
+        ? entry.findings.map((f) => ({
+            title: typeof f?.title === 'string' ? f.title.trim() : '',
+            detail: typeof f?.detail === 'string' ? f.detail.trim() : '',
+          }))
+        : [];
+      sidecarReviews.set(revId, { summary, findings });
+    }
+  };
+
+  const zhEmbedded = evaluatePlanBilingualCompleteness(plan, ['en', 'zh-CN']);
+  const sidecar = loadSidecarRow();
+  if (zhEmbedded.atomic_complete) {
+    if (!available.includes('zh-CN')) available.push('zh-CN');
+    if (sidecar) extractSidecarReviews(sidecar.parsed);
+  } else if (sidecar) {
+    const merged = mergePlanWithSidecarBundle(plan, 'zh-CN', sidecar.parsed);
+    const sidecarCheck = evaluatePlanBilingualCompleteness(merged, ['en', 'zh-CN']);
+    if (sidecarCheck.atomic_complete) {
+      effectivePlan = merged;
+      matchedBundleId = sidecar.bundle_id;
+      matchedBundleDigest = sidecar.bundle_digest;
+      if (!available.includes('zh-CN')) available.push('zh-CN');
+      extractSidecarReviews(sidecar.parsed);
+    }
+  }
+
+  const targetCheck = evaluatePlanBilingualCompleteness(effectivePlan, ['en', designLanguage]);
+  const isCompleteForTarget = available.includes(designLanguage);
+  const activeLanguage: Locale = isCompleteForTarget ? designLanguage : 'en';
+
+  const packageTitles = new Map<string, string>();
+  const cards = new Map<string, LocalizedCardEntry>();
+  let milestoneTitle: string | null = null;
+
+  if (activeLanguage !== 'en' && isCompleteForTarget) {
+    milestoneTitle = effectivePlan.localized?.[activeLanguage]?.title?.trim() || null;
+    for (const ps of effectivePlan.package_specs ?? []) {
+      if (ps.package_id && ps.localized?.[activeLanguage]?.title?.trim()) {
+        packageTitles.set(ps.package_id.trim(), ps.localized[activeLanguage]!.title.trim());
+      }
+    }
+    for (const c of effectivePlan.cards ?? []) {
+      const cid = c.card_id?.trim();
+      const loc = c.localized?.[activeLanguage];
+      if (cid && loc && loc.title?.trim() && loc.initial_prompt?.trim()) {
+        cards.set(cid, {
+          title: loc.title.trim(),
+          initial_prompt: loc.initial_prompt.trim(),
+          ...(loc.review_prompt?.trim() ? { review_prompt: loc.review_prompt.trim() } : {}),
+        });
+      }
+    }
+  }
+
+  return {
+    active_language: activeLanguage,
+    available_languages: available,
+    bilingual_complete: isCompleteForTarget,
+    missing_fields: isCompleteForTarget ? [] : targetCheck.missing_fields,
+    bundle_id: matchedBundleId,
+    bundle_digest: matchedBundleDigest,
+    milestone_title: milestoneTitle,
+    package_titles: packageTitles,
+    cards,
+    reviews: activeLanguage === 'zh-CN' ? sidecarReviews : new Map(),
+  };
+}
 
 export interface ActiveSeatView {
   seat_kind: 'control_host' | 'worker' | 'reviewer';
@@ -248,18 +457,20 @@ export function buildProjectOverview(input: {
   // 4. Per-milestone card acceptances & step lifecycles (preserving earlier milestones when M2 starts!).
   // Map milestone_id -> latest run_id for that milestone!
   const latestRunPerMilestone = new Map<string, string>();
+  const latestFrozenBodyPerMilestone = new Map<string, string>();
   if (tableExists(input.project_db, 'runs') && tableExists(input.project_db, 'run_identities')) {
     const mRuns = input.project_db
       .prepare(
-        `SELECT ri.milestone_id, r.run_id
+        `SELECT ri.milestone_id, r.run_id, r.frozen_body
          FROM runs r
          JOIN run_identities ri ON ri.run_id = r.run_id
          WHERE r.project_id = ?
          ORDER BY r.created_at ASC`,
       )
-      .all(projectId) as { milestone_id: string; run_id: string }[];
+      .all(projectId) as { milestone_id: string; run_id: string; frozen_body: string }[];
     for (const mr of mRuns) {
       latestRunPerMilestone.set(mr.milestone_id, mr.run_id);
+      latestFrozenBodyPerMilestone.set(mr.milestone_id, mr.frozen_body);
     }
   }
 
@@ -315,23 +526,102 @@ export function buildProjectOverview(input: {
     if (loaded) {
       hierarchy = loaded;
     } else {
-      const msIds = [...latestRunPerMilestone.keys()];
+      const syntheticProbeMilestones = new Set([
+        'CLI-QUALIFICATION',
+        'AGY-CLI-QUALIFICATION',
+        'AGY-CLI-DIAGNOSTIC',
+      ]);
+      const syntheticProbeKinds = new Set([
+        'cli_qualification',
+        'agy_cli_qualification',
+        'agy_reviewer_diagnostic',
+      ]);
+      const derivedMilestones: ProjectHierarchyDefinition['milestones'] = [];
+      for (const msId of latestRunPerMilestone.keys()) {
+        const msRunId = latestRunPerMilestone.get(msId);
+        const msSteps = [...(stepLifecycleByMilestone.get(msId)?.keys() ?? [])];
+        let parsedBody: ParsedDeliveryPlanLike | null = null;
+        const rawBody = latestFrozenBodyPerMilestone.get(msId);
+        if (rawBody) {
+          try {
+            parsedBody = JSON.parse(rawBody);
+          } catch { /* ignore */ }
+        }
+        // Exclude synthetic internal capability-probe / diagnostic runs with zero delivery steps from user milestones.
+        if (
+          msSteps.length === 0 &&
+          (syntheticProbeMilestones.has(msId) || (parsedBody?.kind && syntheticProbeKinds.has(parsedBody.kind)))
+        ) {
+          continue;
+        }
+        if (parsedBody && Array.isArray(parsedBody.cards) && parsedBody.cards.length > 0) {
+          const locRes = resolveAtomicPlanLocalization(input.project_db, msRunId, parsedBody, designLanguage);
+          const pkgTitleById = new Map<string, string>();
+          const pkgOrder: string[] = [];
+          for (const ps of parsedBody.package_specs ?? []) {
+            if (typeof ps?.package_id === 'string' && ps.package_id.trim()) {
+              const pid = ps.package_id.trim();
+              if (!pkgTitleById.has(pid)) pkgOrder.push(pid);
+              const enTitle = typeof ps.title === 'string' && ps.title.trim() ? ps.title.trim() : pid;
+              pkgTitleById.set(pid, locRes.package_titles.get(pid) ?? enTitle);
+            }
+          }
+          for (const pid of parsedBody.packages ?? []) {
+            if (typeof pid === 'string' && pid.trim() && !pkgTitleById.has(pid.trim())) {
+              pkgOrder.push(pid.trim());
+              pkgTitleById.set(pid.trim(), locRes.package_titles.get(pid.trim()) ?? pid.trim());
+            }
+          }
+          const cardsByPkg = new Map<string, Array<{ card_id: string; step_id?: string; title: string; deliverable_summary?: string | null }>>();
+          for (const c of parsedBody.cards) {
+            if (typeof c?.card_id !== 'string' || !c.card_id.trim()) continue;
+            const cid = c.card_id.trim();
+            const pid = typeof c.package_id === 'string' && c.package_id.trim() ? c.package_id.trim() : `${msId}-P1`;
+            if (!pkgTitleById.has(pid)) {
+              pkgOrder.push(pid);
+              pkgTitleById.set(pid, locRes.package_titles.get(pid) ?? pid);
+            }
+            const list = cardsByPkg.get(pid) ?? [];
+            const locCard = locRes.cards.get(cid);
+            const promptText = locCard?.initial_prompt ?? (typeof c.initial_prompt === 'string' ? c.initial_prompt : '');
+            const firstLine = promptText ? promptText.split('\n')[0]?.trim() || null : null;
+            const enCardTitle = typeof c.title === 'string' && c.title.trim() ? c.title.trim() : cid;
+            list.push({
+              card_id: cid,
+              step_id: typeof c.step_id === 'string' && c.step_id.trim() ? c.step_id.trim() : cid,
+              title: locCard?.title ?? enCardTitle,
+              deliverable_summary: firstLine,
+            });
+            cardsByPkg.set(pid, list);
+          }
+          const enMsTitle = typeof parsedBody.title === 'string' && parsedBody.title.trim() ? parsedBody.title.trim() : msId;
+          derivedMilestones.push({
+            milestone_id: msId,
+            title: locRes.milestone_title ?? enMsTitle,
+            formally_accepted: acceptedMilestones.has(msId),
+            packages: pkgOrder.map((pid) => ({
+              package_id: pid,
+              title: pkgTitleById.get(pid) ?? pid,
+              cards: cardsByPkg.get(pid) ?? [],
+            })),
+          });
+        } else {
+          derivedMilestones.push({
+            milestone_id: msId,
+            title: typeof parsedBody?.title === 'string' && parsedBody.title.trim() ? parsedBody.title.trim() : msId,
+            formally_accepted: acceptedMilestones.has(msId),
+            packages: msSteps.length > 0
+              ? [{ package_id: `${msId}-P1`, title: 'Default Package', cards: msSteps.map((s) => ({ card_id: s, step_id: s, title: s, deliverable_summary: null })) }]
+              : [],
+          });
+        }
+      }
       hierarchy = {
         project_id: projectId,
         title: `Project ${projectId.slice(0, 8)}`,
         purpose: '',
         background: '',
-        milestones: msIds.map((msId) => {
-          const msSteps = [...(stepLifecycleByMilestone.get(msId)?.keys() ?? [])];
-          return {
-            milestone_id: msId,
-            title: msId,
-            formally_accepted: acceptedMilestones.has(msId),
-            packages: msSteps.length > 0
-              ? [{ package_id: `${msId}-P1`, title: 'Default Package', cards: msSteps.map((s) => ({ card_id: s, step_id: s, title: s, deliverable_summary: null })) }]
-              : [],
-          };
-        }),
+        milestones: derivedMilestones,
       };
     }
   }
@@ -896,6 +1186,48 @@ function loadRegisteredHierarchy(
   };
 }
 
+function computePlanBundleFreshnessFallback(
+  project_db: Database.Database,
+  project_id: string,
+  uiLocale: Locale,
+  designLanguage: Locale,
+): BilingualBundleFreshness {
+  if (tableExists(project_db, 'runs')) {
+    const candidates = project_db
+      .prepare('SELECT run_id, frozen_body FROM runs WHERE project_id=? ORDER BY created_at DESC LIMIT 15')
+      .all(project_id) as Array<{ run_id: string; frozen_body: string }>;
+    for (const c of candidates) {
+      let parsed: ParsedDeliveryPlanLike | null = null;
+      try {
+        parsed = JSON.parse(c.frozen_body) as ParsedDeliveryPlanLike;
+      } catch {
+        continue;
+      }
+      if (parsed && Array.isArray(parsed.cards) && parsed.cards.length > 0) {
+        const res = resolveAtomicPlanLocalization(project_db, c.run_id, parsed, designLanguage);
+        return {
+          ui_locale: uiLocale,
+          design_language: designLanguage,
+          available_languages: res.available_languages,
+          bundle_id: res.bundle_id,
+          bundle_digest: res.bundle_digest,
+          freshness: res.bilingual_complete ? 'fresh' : 'untranslated',
+          model_calls_triggered: 0,
+        };
+      }
+    }
+  }
+  return {
+    ui_locale: uiLocale,
+    design_language: designLanguage,
+    available_languages: [],
+    bundle_id: null,
+    bundle_digest: null,
+    freshness: 'no_bundle',
+    model_calls_triggered: 0,
+  };
+}
+
 function computeBundleFreshness(
   project_db: Database.Database,
   project_id: string,
@@ -903,30 +1235,14 @@ function computeBundleFreshness(
   designLanguage: Locale,
 ): BilingualBundleFreshness {
   if (!tableExists(project_db, 'design_bundles')) {
-    return {
-      ui_locale: uiLocale,
-      design_language: designLanguage,
-      available_languages: [],
-      bundle_id: null,
-      bundle_digest: null,
-      freshness: 'no_bundle',
-      model_calls_triggered: 0,
-    };
+    return computePlanBundleFreshnessFallback(project_db, project_id, uiLocale, designLanguage);
   }
   const latest = project_db
     .prepare('SELECT bundle_id, digest, body, translations, state_version FROM design_bundles WHERE project_id=? ORDER BY state_version DESC LIMIT 1')
     .get(project_id) as { bundle_id: string; digest: string; body: string; translations: string; state_version: number } | undefined;
 
   if (!latest) {
-    return {
-      ui_locale: uiLocale,
-      design_language: designLanguage,
-      available_languages: [],
-      bundle_id: null,
-      bundle_digest: null,
-      freshness: 'no_bundle',
-      model_calls_triggered: 0,
-    };
+    return computePlanBundleFreshnessFallback(project_db, project_id, uiLocale, designLanguage);
   }
 
   let selectedLanguages: Locale[] = [];

@@ -57,6 +57,7 @@
    - **Linux / Windows 容器检查镜像**：若计划在 Linux 或 Windows 跑带检查卡片，可在顶层配置 `check_runtime: { "container_image": "<repo>@sha256:<64位十六进制>" }`（或提示 Owner 审核时通过 `--check-image` 显式指定）。
    - **显式预算上限**：设置合理的整数 `budget_limit_units`（建议 `>=` 写卡数 + 返修余量）。
    - **零密钥与零评审器覆盖**：严禁写入任何令牌或密钥；手动模式计划禁止设置 `internal_reviewer_adapter_id` 或 `external_reviewer_adapter_id`。
+   - **原子双语内容（非英文用户必做）**：当用户使用中文（或项目启用 `en+zh-CN`）时，必须在计划顶层声明 `"design_content_languages": ["en", "zh-CN"]`，并同步、原子性地为**里程碑、每一个任务包、每一张任务卡**（`title`、`initial_prompt`，以及存在时的 `review_prompt`）补齐 `localized["zh-CN"]`；英文基准供执行与复核消费，中文供人类审阅，缺任一字段都会触发 `bilingual_incomplete` 整单拒绝（半翻译视作未完成）。
 3. **移交人类前必须先跑本地静态校验**：
    ```sh
    milestone-flow plan validate --plan /绝对路径/plan.json --workspace /绝对路径/项目目录

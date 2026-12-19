@@ -39,6 +39,7 @@ import {
   resolveEffectiveRequiredReviewStages,
 } from './review-evidence.ts';
 import {
+  composeIndependentReviewPrompt,
   runDeterministicCheck,
   validateVerdictBinding,
   type CheckRunResult,
@@ -949,11 +950,21 @@ export async function consumeQueuedMcpReviewsForRun(
       if (!claimed) continue;
 
       // 6. Execute independent read-only review strictly against `mat.snapshotDir` with formal workspace explicitly denied!
-      const reviewPrompt =
+      const mcpBasePrompt =
         cardSpec.review_prompt ??
         `Independently review MCP-submitted candidate ${row.candidate_digest} for card ${row.card_id} (${scopePaths.join(', ')}).${
           row.submission_summary ? ` Summary: ${row.submission_summary}` : ''
         }`;
+      const reviewPrompt = composeIndependentReviewPrompt({
+        base_prompt: mcpBasePrompt,
+        step_id: row.card_id,
+        candidate_digest: row.candidate_digest,
+        changed_files: [...scopePaths],
+        ...(cardSpec.title?.trim() ? { task_title: cardSpec.title } : {}),
+        ...(cardSpec.initial_prompt?.trim() ? { task_specification: cardSpec.initial_prompt } : {}),
+        ...(cardSpec.allowed_paths.length > 0 ? { allowed_paths: cardSpec.allowed_paths } : {}),
+        ...(cardSpec.checks.length > 0 ? { checks: cardSpec.checks } : {}),
+      });
       const startedAt = Date.now();
       let verdict: ReviewVerdict | null = null;
       let reviewError: string | null = null;

@@ -21,6 +21,7 @@ import {
   type PersistedProcessIdentity,
 } from '../../application/process-identity.ts';
 import { ProtocolError } from '../../protocol/errors.ts';
+import { runtimeJsExecEnv, runtimeJsExecPrefixArgs } from '../../platform/contracts/process.ts';
 import { terminateProcessTree } from '../codex/codex-worker-parsing.ts';
 
 export const GENERIC_CLI_DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -374,19 +375,23 @@ export async function verifyLocalProcessTreeSupervision(
   const pidFile = join(probeDir, 'gc.pid');
   const pidTmp = `${pidFile}.tmp`;
   try {
+    const prefixArgs = runtimeJsExecPrefixArgs();
+    const gcArgv = [...prefixArgs, '-e', 'setInterval(() => {}, 1000)'];
     const child = spawn(
       process.execPath,
       [
+        ...prefixArgs,
         '-e',
         `const fs = require('node:fs');
 const { spawn } = require('node:child_process');
-const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+const gc = spawn(process.execPath, ${JSON.stringify(gcArgv)}, { stdio: 'ignore' });
 fs.writeFileSync(${JSON.stringify(pidTmp)}, String(gc.pid));
 fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)});
 setInterval(() => {}, 1000);`,
       ],
       {
         cwd: probeDir,
+        env: runtimeJsExecEnv(),
         detached: process.platform !== 'win32',
         shell: false,
         stdio: 'ignore',

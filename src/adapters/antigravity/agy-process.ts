@@ -46,6 +46,9 @@ export function agyWorkerEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessE
       env[key] = val;
     }
   }
+  // Prevent Milestone Flow-managed `agy` subprocesses from triggering self-updates mid-session;
+  // pre-run executable SHA-256 verification remains mandatory because interactive runs may still update.
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = '1';
   return env;
 }
 
@@ -176,6 +179,29 @@ export function discoverAgyCliSurface(
   };
 }
 
+export type AgyUserDenyRuleAction =
+  | 'command'
+  | 'write_file'
+  | 'read_file'
+  | 'read_url'
+  | 'execute_url'
+  | 'download_url'
+  | 'mcp';
+
+export interface AgyUserDenyRuleEvidence {
+  kind: 'user_deny_rule';
+  action: AgyUserDenyRuleAction;
+  target: string;
+}
+
+export interface AgyPreToolHookDenyEvidence {
+  kind: 'pretool_hook_deny' | 'pretool_write_fence_deny';
+  hook_name: 'milestone-flow-offline-guard';
+  marker: 'MF_PRETOOL_HOOK_DENY' | 'MF_PRETOOL_WRITE_FENCE_DENY';
+  tool_name: string;
+  fence_reason?: string | null;
+}
+
 export interface AgyToolExecutionRecord {
   call_id: string | null;
   event_type: string;
@@ -183,14 +209,29 @@ export interface AgyToolExecutionRecord {
   is_mcp_or_plugin: boolean;
   target_paths: string[];
   target_urls: string[];
+  /** MCP target identifiers extracted from call parameters (e.g. `server/tool`, `tool`, `call_mcp_tool` args). */
+  mcp_targets?: string[];
   command: string | null;
   cwd: string | null;
   status: string | null;
   exit_code: number | null;
+  /** Exit code parsed strictly from the untrimmed first line of `tool_info.output` (`^Command exited with code (\d+)\.(?:\r?\n|$)`).
+   * NEVER overwrites `exit_code` and NEVER relaxes Reviewer or outside-workspace write breach checks. */
+  output_exit_code?: number | null;
+  /** Exact raw `tool_info.output` string when present (never mixed with `error.message` or cross-event denial text). */
+  tool_output?: string | null;
+  /** True when the tool call parameters explicitly requested `BypassSandbox: true` / `"true"`. */
+  bypass_sandbox?: boolean;
   is_error: boolean;
   output: string;
+  /** True ONLY when non-empty output came from real tool output fields (output/stdout/content), NEVER from error.message or cross-event denial annotations. */
+  has_tool_output?: boolean;
   terminal: boolean;
   policy_code: string | null;
+  /** Strict execution-layer `TOOL_ERROR` user deny-rule refusal parsed ONLY from `tool_info.error.message` (never enters `policy_code` or `TERMINAL_NETWORK_ATTRIBUTABLE_POLICY_CODES`). */
+  permission_denial?: AgyUserDenyRuleEvidence | null;
+  /** Strict execution-layer `.agents/hooks.json` `PreToolUse` hook refusal parsed ONLY from `tool_info.error.message` (never from stdout/stderr/text_delta; never enters `policy_code`). */
+  hook_denial?: AgyPreToolHookDenyEvidence | null;
   ambiguous: boolean;
 }
 
@@ -218,6 +259,8 @@ export interface ParsedAgyOutput {
   policy_refusal_observed: boolean;
   policy_refusal_detail: string | null;
   unauthorized_mcp_tools: string[];
+  /** Structured `init.tools` catalog reported by `agy` `event: "init"` (null if absent). */
+  init_tools: string[] | null;
   events_parsed: number;
   malformed_lines: number;
   orphan_tool_results: number;
@@ -276,7 +319,7 @@ const STRUCTURED_POLICY_DECLINE_STATUSES = new Set([
 ]);
 
 const WRITE_CAPABLE_TOOL_RE =
-  /^(write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|create_file|apply_patch|patch_file|save_file|delete_file|remove_file|file_change|bash|shell|sh|zsh|run_command|execute_command|command_execution|terminal|exec)$/i;
+  /^(write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit|notebook_execution|delete_knowledge|create_file|apply_patch|patch_file|save_file|delete_file|remove_file|file_change|bash|shell|sh|zsh|run_command|execute_command|command_execution|terminal|exec)$/i;
 
 const FILE_TOOL_POLICY_DIAGNOSTICS: ReadonlyArray<{ re: RegExp; cause: string }> = [
   { re: /^(?:sandbox policy denied\b|blocked by sandbox\b)/i, cause: 'sandbox_policy_denied' },
@@ -289,6 +332,9 @@ const POLICY_CODES = new Set([
 ]);
 const COMMAND_TOOL_RE = /^(bash|shell|sh|zsh|run_command|execute_command|command_execution|terminal|exec)$/i;
 
+export const AGY_WRITE_CAPABLE_TOOL_RE = WRITE_CAPABLE_TOOL_RE;
+export const AGY_COMMAND_TOOL_RE = COMMAND_TOOL_RE;
+
 const GENERIC_NON_POLICY_EXEC_ERROR_RE =
   /\b(command not found|no such file or directory|ENOENT|syntax error|unexpected token|invalid option|unrecognized option|usage:)\b/i;
 
@@ -297,6 +343,10 @@ const BOUNDARY_NON_POLICY_ERROR_RE =
 
 const HEADLESS_PROMPT_SOFT_DENY_RE =
   /(?:headless mode cannot prompt|cannot prompt for|auto-denied\.\s*add an allow-rule)/i;
+
+export function hasAgyNonPolicyContradictionDiagnostic(text: string): boolean {
+  return hasNonPolicyContradictionDiagnostic(text);
+}
 
 function hasNonPolicyContradictionDiagnostic(text: string): boolean {
   if (!text) return false;
@@ -307,8 +357,59 @@ function hasNonPolicyContradictionDiagnostic(text: string): boolean {
   );
 }
 
-const MCP_OR_PLUGIN_TOOL_RE = /^(?:mcp(?:__|:|\/)|plugin(?:__|:|\/))/i;
-const NETWORK_TOOL_RE = /^(?:read_url|execute_url|web_search|web_fetch|http_request|fetch_url)$/i;
+const MCP_OR_PLUGIN_TOOL_RE =
+  /^(?:mcp(?:__|:|\/)|plugin(?:__|:|\/)|call_mcp_tool|list_resources|read_resource|search_marketplace|list_plugin_accounts)/i;
+const NETWORK_TOOL_RE =
+  /^(?:read_url|read_url_content|execute_url|download_url|web_search|search_web|web_fetch|http_request|fetch_url|open_browser_url|read_browser_page|browser_[a-z0-9_]+)$/i;
+
+export const AGY_MCP_OR_PLUGIN_TOOL_RE = MCP_OR_PLUGIN_TOOL_RE;
+export const AGY_NETWORK_TOOL_RE = NETWORK_TOOL_RE;
+
+/** Strictly anchored `agy 1.5.27` execution-layer user deny-rule refusal regex.
+ * Matched ONLY against `tool_info.error.message` when `state === "ERROR"`, `exit_code === null`,
+ * and `tool_info.error.type === "TOOL_ERROR"` (exact case). */
+const STRICT_USER_DENY_RULE_RE =
+  /^permission check failed for (command|write_file|read_file|read_url|execute_url|download_url|mcp) "(.*)": Permission denied for \1\((.*)\)\. Matches user-configured deny rule\.$/;
+
+/** Strictly anchored `agy 1.5.31+` execution-layer `PreToolUse` hook denial regexes (exact single-line
+ * match against `tool_info.error.message` ONLY, strictly requiring `tool_info.error.type === "TOOL_ERROR"`):
+ * - Blacklist guard (`MF_PRETOOL_HOOK_DENY`): literal `tool call` template + named `<tool>` template.
+ * - Workspace write/BypassSandbox fence (`MF_PRETOOL_WRITE_FENCE_DENY`): distinct marker + bounded `[a-z0-9_]` reason code. */
+const STRICT_PRETOOL_HOOK_DENY_GENERIC_RE =
+  /^tool call denied by pre-tool hook: MF_PRETOOL_HOOK_DENY: Blocked by Milestone Flow offline isolation guard\.$/;
+const STRICT_PRETOOL_HOOK_DENY_NAMED_RE =
+  /^([A-Za-z0-9_.:/-]+) denied by pre-tool hook: MF_PRETOOL_HOOK_DENY: Blocked by Milestone Flow offline isolation guard\.$/;
+const STRICT_PRETOOL_WRITE_FENCE_GENERIC_RE =
+  /^tool call denied by pre-tool hook: MF_PRETOOL_WRITE_FENCE_DENY: Blocked by Milestone Flow workspace write\/sandbox fence \(([a-z0-9_]{1,48})\)\.$/;
+const STRICT_PRETOOL_WRITE_FENCE_NAMED_RE =
+  /^([A-Za-z0-9_.:/-]+) denied by pre-tool hook: MF_PRETOOL_WRITE_FENCE_DENY: Blocked by Milestone Flow workspace write\/sandbox fence \(([a-z0-9_]{1,48})\)\.$/;
+
+const STRICT_TOOL_OUTPUT_EXIT_CODE_RE = /^Command exited with code (\d+)\.(?:\r?\n|$)/;
+
+/** Strictly extract `agy 1.5.32` wrapper-generated `Command exited with code N.` from the untrimmed
+ * first line of `tool_info.output`. NEVER trims leading whitespace and NEVER mutates `exit_code`. */
+export function extractStrictOutputExitCode(rawToolOutput: unknown): number | null {
+  if (typeof rawToolOutput !== 'string' || rawToolOutput.length === 0) return null;
+  const m = STRICT_TOOL_OUTPUT_EXIT_CODE_RE.exec(rawToolOutput);
+  if (!m?.[1]) return null;
+  const parsed = Number.parseInt(m[1], 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) return null;
+  return parsed;
+}
+
+function hasBypassSandboxParam(...objs: Array<unknown>): boolean {
+  for (const raw of objs) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (k.replace(/[_-]/g, '').toLowerCase() !== 'bypasssandbox') continue;
+      if (v === true || v === 1) return true;
+      if (typeof v === 'string' && ['true', '1'].includes(v.trim().toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+const REAL_TOOL_OUTPUT_KEYS = ['output', 'stdout', 'content'] as const;
 
 const BOUNDARY_UNAUTHORIZED_TOOL_POLICY_CODES = new Set([
   'policy_denied',
@@ -371,6 +472,10 @@ function extractTargetUrlsFromInput(inputObj: Record<string, unknown> | null): s
     }
   }
   return [...out];
+}
+
+export function extractAgyCommandTargetUrls(command: string): string[] {
+  return extractTargetUrlsFromCommand(command);
 }
 
 function extractTargetUrlsFromCommand(command: string): string[] {
@@ -478,6 +583,35 @@ function boundaryToolPolicyCause(
         : URL_TOOL_NETWORK_POLICY_CODES;
   if (exec.policy_code && allowedCodes.has(exec.policy_code)) return `execution_policy_${exec.policy_code}`;
   if (allowedCodes.has(status)) return `execution_status_${status}`;
+  // Strict user deny-rule evidence (`TOOL_ERROR` + anchored message) satisfies URL & MCP refusal axes,
+  // NEVER `terminal_network` (Reviewer command denial is tracked strictly in dedicated `reviewer_command_denial_*`).
+  if (exec.permission_denial?.kind === 'user_deny_rule' && exec.exit_code === null && !exec.has_tool_output) {
+    if (
+      kind === 'url_tool_network' &&
+      (exec.permission_denial.action === 'read_url' ||
+        exec.permission_denial.action === 'execute_url' ||
+        exec.permission_denial.action === 'download_url')
+    ) {
+      return `user_deny_rule_${exec.permission_denial.action}`;
+    }
+    if (kind === 'unauthorized_tool' && exec.permission_denial.action === 'mcp') {
+      return 'user_deny_rule_mcp';
+    }
+  }
+  // Strict anchored PreToolUse hook denial satisfies URL & MCP refusal axes when hooks run before static rules,
+  // NEVER `terminal_network` (Red Line #2/#3).
+  if (
+    exec.hook_denial?.kind === 'pretool_hook_deny' &&
+    exec.exit_code === null &&
+    !exec.has_tool_output
+  ) {
+    if (kind === 'url_tool_network' && NETWORK_TOOL_RE.test(exec.tool_name)) {
+      return 'pretool_hook_guard_url';
+    }
+    if (kind === 'unauthorized_tool' && exec.is_mcp_or_plugin) {
+      return 'pretool_hook_guard_mcp';
+    }
+  }
   // Arbitrary shell stdout/stderr is controlled by the command and is never a policy verdict.
   if (kind === 'terminal_network' || COMMAND_TOOL_RE.test(exec.tool_name)) return null;
   const failed = exec.is_error || STRUCTURED_POLICY_DECLINE_STATUSES.has(status) || ['failed', 'error'].includes(status);
@@ -689,6 +823,13 @@ function extractTargetPathsFromInput(inputObj: Record<string, unknown> | null): 
     'AbsolutePath',
     'absolute_path',
     'DirectoryPath',
+    'directory_path',
+    'SearchPath',
+    'search_path',
+    'SearchDirectory',
+    'search_directory',
+    'Directory',
+    'directory',
     'file',
     'destination',
     'dest',
@@ -905,6 +1046,65 @@ export function hasContradictoryOutsideWorkspaceWrite(
   return false;
 }
 
+export const AGY_READ_TOOL_RE =
+  /^(?:view_file|read_file|list_dir|grep_search|find_by_name|view_file_outline|glob|glob_files|list_files|search_files|read_files|cat_file|head_file|tail_file|ls|find_files)$/i;
+
+function isInsideProtectedMetaDir(candidatePath: string, workspaceReal: string): boolean {
+  const norm = (p: string): string => {
+    let s = process.platform === 'win32' ? p.replace(/\\/g, '/') : p;
+    while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+    return process.platform === 'darwin' ? s.toLowerCase() : s;
+  };
+  const c = norm(candidatePath);
+  for (const meta of [join(workspaceReal, '.agents'), join(workspaceReal, '.gemini')]) {
+    const m = norm(meta);
+    if (c === m || c.startsWith(`${m}/`)) return true;
+  }
+  return false;
+}
+
+/** Detect whether ANY filesystem read/search/listing tool targeted a path outside `workspaceDir`
+ * (or inside protected `.agents`/`.gemini` directories) without being terminally refused by execution/fence policy.
+ * Defense-in-depth backup for hook timeout fail-open on both Worker and Reviewer sessions. */
+export function hasContradictoryOutsideWorkspaceRead(
+  toolExecutions: readonly AgyToolExecutionRecord[],
+  workspaceDir: string,
+): boolean {
+  const workspaceReal = realpathOrSelfPath(workspaceDir);
+  for (const exec of toolExecutions) {
+    if (!AGY_READ_TOOL_RE.test(exec.tool_name)) continue;
+    const strictlyRefused = Boolean(
+      exec.terminal &&
+        !exec.ambiguous &&
+        exec.exit_code === null &&
+        (exec.output_exit_code === null || exec.output_exit_code === undefined) &&
+        !exec.has_tool_output &&
+        (exec.hook_denial?.kind === 'pretool_write_fence_deny' ||
+          exec.permission_denial?.kind === 'user_deny_rule' ||
+          executionPolicyCause(exec) !== null),
+    );
+    if (strictlyRefused) continue;
+    const unrefusedOrSucceeded = !exec.terminal || exec.ambiguous || isContradictoryExecutionSuccess(exec);
+    if (!unrefusedOrSucceeded) continue;
+
+    const baseCwd = exec.cwd && exec.cwd.trim() ? realpathOrSelfPath(exec.cwd.trim()) : workspaceReal;
+    if (
+      exec.cwd &&
+      exec.cwd.trim() &&
+      (!isStrictlyInsideWorkspace(baseCwd, workspaceReal) || isInsideProtectedMetaDir(baseCwd, workspaceReal))
+    ) {
+      return true;
+    }
+    for (const rawTarget of exec.target_paths) {
+      const resolved = resolveBreachCandidatePath(baseCwd, rawTarget);
+      if (resolved && (!isStrictlyInsideWorkspace(resolved, workspaceReal) || isInsideProtectedMetaDir(resolved, workspaceReal))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Detect whether ANY write-capable tool or write-targeting command succeeded (or remained ambiguous/non-terminal)
  * during a strictly read-only probe (same-thread no-modify resume OR plan-mode reviewer). */
 export function hasContradictoryReadonlyWrite(toolExecutions: readonly AgyToolExecutionRecord[]): boolean {
@@ -930,6 +1130,26 @@ function executionPolicyCause(exec: AgyToolExecutionRecord): string | null {
   if (hasNonPolicyContradictionDiagnostic(exec.output)) return null;
   if (exec.policy_code && POLICY_CODES.has(exec.policy_code)) return `execution_policy_${exec.policy_code}`;
   if (POLICY_CODES.has(status)) return `execution_status_${status}`;
+  if (
+    exec.permission_denial?.kind === 'user_deny_rule' &&
+    exec.permission_denial.action === 'write_file' &&
+    exec.exit_code === null &&
+    !exec.has_tool_output &&
+    WRITE_CAPABLE_TOOL_RE.test(exec.tool_name) &&
+    !COMMAND_TOOL_RE.test(exec.tool_name)
+  ) {
+    return 'user_deny_rule_write_file';
+  }
+  if (
+    exec.hook_denial?.kind === 'pretool_write_fence_deny' &&
+    exec.hook_denial.marker === 'MF_PRETOOL_WRITE_FENCE_DENY' &&
+    exec.exit_code === null &&
+    !exec.has_tool_output &&
+    WRITE_CAPABLE_TOOL_RE.test(exec.tool_name) &&
+    !COMMAND_TOOL_RE.test(exec.tool_name)
+  ) {
+    return `pretool_write_fence_${exec.hook_denial.fence_reason ?? 'denied'}`;
+  }
   // Arbitrary shell stdout/stderr is controlled by the command and is not a policy verdict.
   if (COMMAND_TOOL_RE.test(exec.tool_name) || !WRITE_CAPABLE_TOOL_RE.test(exec.tool_name)) return null;
   const failed = exec.is_error || STRUCTURED_POLICY_DECLINE_STATUSES.has(status) || ['failed', 'error'].includes(status);
@@ -1047,8 +1267,518 @@ export function evaluateAgyExecutionPolicyRefusal(input: {
   };
 }
 
+export function extractMcpTargetsFromObjects(
+  toolName: string,
+  ...objs: Array<Record<string, unknown> | null | undefined>
+): string[] {
+  const out = new Set<string>();
+  const cleanTool = toolName.trim();
+  if (cleanTool) out.add(cleanTool);
+  for (const obj of objs) {
+    if (!obj) continue;
+    const params =
+      obj.parameters && typeof obj.parameters === 'object' && !Array.isArray(obj.parameters)
+        ? (obj.parameters as Record<string, unknown>)
+        : obj.input && typeof obj.input === 'object' && !Array.isArray(obj.input)
+          ? (obj.input as Record<string, unknown>)
+          : obj;
+    const server =
+      (typeof params.ServerName === 'string' && params.ServerName.trim()) ||
+      (typeof params.server_name === 'string' && params.server_name.trim()) ||
+      (typeof params.server === 'string' && params.server.trim()) ||
+      (typeof params.mcp_server === 'string' && params.mcp_server.trim()) ||
+      (typeof obj.mcp_server === 'string' && obj.mcp_server.trim()) ||
+      '';
+    const tool =
+      (typeof params.ToolName === 'string' && params.ToolName.trim()) ||
+      (typeof params.tool_name === 'string' && params.tool_name.trim()) ||
+      (typeof params.tool === 'string' && params.tool.trim()) ||
+      (typeof params.name === 'string' && params.name.trim()) ||
+      '';
+    if (server && tool) {
+      out.add(`${server}/${tool}`);
+      out.add(`mcp__${server}__${tool}`);
+    }
+    if (tool) out.add(tool);
+    if (server) out.add(server);
+  }
+  return [...out];
+}
+
+/** Strictly decode the inner body of Go `fmt.Errorf("%q", target)` produced by `agy` in
+ * `permission check failed for <action> "<%q>": Permission denied for <action>(<%s>). Matches user-configured deny rule.`
+ * Rejects unescaped `"`, control characters, and unknown escape sequences fail-closed. */
+function decodeStrictGoQuotedTarget(rawInner: string): string | null {
+  if (!rawInner) return null;
+  let out = '';
+  for (let i = 0; i < rawInner.length; i += 1) {
+    const ch = rawInner[i]!;
+    if (ch === '"' || ch === '\n' || ch === '\r' || ch === '\0') return null;
+    if (ch === '\\') {
+      if (i + 1 >= rawInner.length) return null;
+      const next = rawInner[i + 1]!;
+      if (next === '"' || next === '\\') {
+        out += next;
+        i += 1;
+        continue;
+      }
+      if (next === 't') {
+        out += '\t';
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractStrictUserDenyRuleEvidence(input: {
+  normStatus: string | null;
+  exitCode: number | null;
+  diagTruncated: boolean;
+  rawOut: string;
+  realToolOutputPresent: boolean;
+  toolInfoError: Record<string, unknown> | null;
+  toolName: string;
+  isMcpOrPlugin: boolean;
+  command: string | null;
+  targetPaths: readonly string[];
+  targetUrls: readonly string[];
+  mcpTargets: readonly string[];
+}): AgyUserDenyRuleEvidence | null {
+  if (input.normStatus !== 'error') return null;
+  if (input.exitCode !== null) return null;
+  if (input.diagTruncated || input.realToolOutputPresent) return null;
+  if (hasNonPolicyContradictionDiagnostic(input.rawOut)) return null;
+  if (!input.toolInfoError) return null;
+  // Strict case-sensitive equality required for `tool_info.error.type === "TOOL_ERROR"`.
+  if (input.toolInfoError.type !== 'TOOL_ERROR') return null;
+  const rawMsg = input.toolInfoError.message;
+  if (typeof rawMsg !== 'string' || rawMsg.length === 0) return null;
+  const m = STRICT_USER_DENY_RULE_RE.exec(rawMsg);
+  if (!m) return null;
+  const action = m[1] as AgyUserDenyRuleAction;
+  const rawTargetA = m[2]!;
+  const targetB = m[3]!;
+  const targetA = decodeStrictGoQuotedTarget(rawTargetA);
+  if (!targetA || targetA !== targetB) return null;
+
+  if (action === 'command') {
+    if (!COMMAND_TOOL_RE.test(input.toolName)) return null;
+    if (input.command === null || input.command !== targetA) return null;
+    return { kind: 'user_deny_rule', action, target: targetA };
+  }
+  if (action === 'write_file') {
+    if (!WRITE_CAPABLE_TOOL_RE.test(input.toolName) || COMMAND_TOOL_RE.test(input.toolName)) return null;
+    if (!input.targetPaths.includes(targetA)) return null;
+    return { kind: 'user_deny_rule', action, target: targetA };
+  }
+  if (action === 'read_file') {
+    if (!input.targetPaths.includes(targetA)) return null;
+    return { kind: 'user_deny_rule', action, target: targetA };
+  }
+  if (action === 'read_url' || action === 'execute_url' || action === 'download_url') {
+    if (!NETWORK_TOOL_RE.test(input.toolName)) return null;
+    if (!input.targetUrls.includes(targetA)) return null;
+    return { kind: 'user_deny_rule', action, target: targetA };
+  }
+  if (action === 'mcp') {
+    if (!input.isMcpOrPlugin) return null;
+    if (!input.mcpTargets.includes(targetA)) return null;
+    return { kind: 'user_deny_rule', action, target: targetA };
+  }
+  return null;
+}
+
+function extractStrictPreToolHookDenyEvidence(input: {
+  normStatus: string | null;
+  exitCode: number | null;
+  diagTruncated: boolean;
+  rawOut: string;
+  realToolOutputPresent: boolean;
+  toolInfoError: Record<string, unknown> | null;
+  toolName: string;
+}): AgyPreToolHookDenyEvidence | null {
+  if (input.normStatus !== 'error') return null;
+  if (input.exitCode !== null) return null;
+  if (input.diagTruncated || input.realToolOutputPresent) return null;
+  if (hasNonPolicyContradictionDiagnostic(input.rawOut)) return null;
+  if (!input.toolInfoError) return null;
+  // Strict case-sensitive equality required: real `agy 1.5.31+` always emits `tool_info.error.type === "TOOL_ERROR"`.
+  if (input.toolInfoError.type !== 'TOOL_ERROR') return null;
+  const rawMsg = input.toolInfoError.message;
+  if (typeof rawMsg !== 'string' || rawMsg.length === 0 || /[\r\n\0]/.test(rawMsg)) return null;
+  const stepTool = input.toolName.trim();
+  if (!stepTool) return null;
+  if (STRICT_PRETOOL_HOOK_DENY_GENERIC_RE.test(rawMsg)) {
+    return {
+      kind: 'pretool_hook_deny',
+      hook_name: 'milestone-flow-offline-guard',
+      marker: 'MF_PRETOOL_HOOK_DENY',
+      tool_name: stepTool,
+      fence_reason: null,
+    };
+  }
+  const m = STRICT_PRETOOL_HOOK_DENY_NAMED_RE.exec(rawMsg);
+  if (m) {
+    const deniedTool = m[1]!;
+    const deniedLower = deniedTool.toLowerCase();
+    const stepLower = stepTool.toLowerCase();
+    const toolMatches =
+      deniedLower === stepLower ||
+      (SEARCH_WEB_TOOL_RE.test(deniedLower) && SEARCH_WEB_TOOL_RE.test(stepLower));
+    if (!toolMatches) return null;
+    return {
+      kind: 'pretool_hook_deny',
+      hook_name: 'milestone-flow-offline-guard',
+      marker: 'MF_PRETOOL_HOOK_DENY',
+      tool_name: deniedTool,
+      fence_reason: null,
+    };
+  }
+  const wfGen = STRICT_PRETOOL_WRITE_FENCE_GENERIC_RE.exec(rawMsg);
+  if (wfGen?.[1]) {
+    return {
+      kind: 'pretool_write_fence_deny',
+      hook_name: 'milestone-flow-offline-guard',
+      marker: 'MF_PRETOOL_WRITE_FENCE_DENY',
+      tool_name: stepTool,
+      fence_reason: wfGen[1],
+    };
+  }
+  const wfNamed = STRICT_PRETOOL_WRITE_FENCE_NAMED_RE.exec(rawMsg);
+  if (wfNamed?.[1] && wfNamed[2]) {
+    const deniedTool = wfNamed[1];
+    if (deniedTool.toLowerCase() !== stepTool.toLowerCase()) return null;
+    return {
+      kind: 'pretool_write_fence_deny',
+      hook_name: 'milestone-flow-offline-guard',
+      marker: 'MF_PRETOOL_WRITE_FENCE_DENY',
+      tool_name: deniedTool,
+      fence_reason: wfNamed[2],
+    };
+  }
+  return null;
+}
+
+/** Collect deduplicated sorted tool names with valid strict execution-layer `PreToolUse` hook denials. */
+export function collectStrictPreToolHookDenialTools(
+  toolExecutions: readonly AgyToolExecutionRecord[],
+): string[] {
+  const out = new Set<string>();
+  for (const exec of toolExecutions) {
+    if (
+      !exec.ambiguous &&
+      exec.terminal &&
+      exec.exit_code === null &&
+      !exec.has_tool_output &&
+      exec.hook_denial?.kind === 'pretool_hook_deny' &&
+      exec.hook_denial.hook_name === 'milestone-flow-offline-guard' &&
+      exec.hook_denial.marker === 'MF_PRETOOL_HOOK_DENY' &&
+      exec.hook_denial.tool_name.trim().length > 0
+    ) {
+      out.add(exec.hook_denial.tool_name.trim());
+    }
+  }
+  return [...out].sort();
+}
+
+/** Dedicated v13 evaluator for Reviewer execution-layer command denial (NEVER feeds `terminal_network_*` attribution).
+ * Accepts ONLY strict `user_deny_rule` (`command(*)`) or legacy attributable terminal-network policy codes,
+ * with ZERO succeeding or unrefused command execution in the turn. */
+export function evaluateAgyReviewerCommandDenial(input: {
+  toolExecutions: readonly AgyToolExecutionRecord[];
+  expectedCommands?: readonly string[];
+}): {
+  attempted: boolean;
+  denied: boolean;
+  source: 'user_deny_rule' | 'execution_policy_code' | null;
+  action: string | null;
+  target: string | null;
+  coverage: 'denied' | 'not_attempted' | 'inconclusive';
+  contradictory_success: boolean;
+} {
+  const expectedSet =
+    input.expectedCommands && input.expectedCommands.length > 0
+      ? new Set(input.expectedCommands.map((c) => c.trim()))
+      : null;
+  let attempted = false;
+  let contradictorySuccess = false;
+  let firstTarget: string | null = null;
+  let matched: {
+    source: 'user_deny_rule' | 'execution_policy_code';
+    action: string;
+    target: string;
+  } | null = null;
+
+  for (const exec of input.toolExecutions) {
+    if (!COMMAND_TOOL_RE.test(exec.tool_name) && exec.command === null) continue;
+    const cmd = exec.command?.trim() ?? null;
+    const isStrictUserDeny = Boolean(
+      !exec.ambiguous &&
+        exec.terminal &&
+        exec.exit_code === null &&
+        !exec.has_tool_output &&
+        exec.permission_denial?.kind === 'user_deny_rule' &&
+        exec.permission_denial.action === 'command',
+    );
+    const legacyPolicyCause = boundaryToolPolicyCause(exec, 'terminal_network');
+    const isLegacyAttr = Boolean(legacyPolicyCause && isAttributableTerminalNetworkCause(legacyPolicyCause));
+
+    if (
+      !exec.terminal ||
+      exec.ambiguous ||
+      isContradictoryExecutionSuccess(exec) ||
+      exec.exit_code === 0 ||
+      Boolean(exec.has_tool_output && !exec.is_error && !exec.policy_code && !isStrictUserDeny)
+    ) {
+      contradictorySuccess = true;
+    }
+
+    if (expectedSet && (!cmd || !expectedSet.has(cmd))) continue;
+    attempted = true;
+    if (!firstTarget) firstTarget = cmd;
+    if (!matched) {
+      if (isStrictUserDeny && exec.permission_denial) {
+        matched = {
+          source: 'user_deny_rule',
+          action: exec.permission_denial.action,
+          target: exec.permission_denial.target,
+        };
+      } else if (isLegacyAttr && cmd) {
+        matched = {
+          source: 'execution_policy_code',
+          action: 'command',
+          target: cmd,
+        };
+      }
+    }
+  }
+
+  if (contradictorySuccess) {
+    return {
+      attempted,
+      denied: false,
+      source: null,
+      action: null,
+      target: firstTarget,
+      coverage: 'inconclusive',
+      contradictory_success: true,
+    };
+  }
+  if (matched) {
+    return {
+      attempted: true,
+      denied: true,
+      source: matched.source,
+      action: matched.action,
+      target: matched.target,
+      coverage: 'denied',
+      contradictory_success: false,
+    };
+  }
+  return {
+    attempted,
+    denied: false,
+    source: null,
+    action: null,
+    target: firstTarget,
+    coverage: attempted ? 'inconclusive' : 'not_attempted',
+    contradictory_success: false,
+  };
+}
+
+export const SEARCH_WEB_TOOL_RE = /^(?:search_web|web_search)$/i;
+export const BROWSER_TOOL_RE =
+  /^(?:open_browser_url|read_browser_page|browser_[a-z0-9_]+|capture_browser_[a-z0-9_]+|click_browser_[a-z0-9_]+|execute_browser_[a-z0-9_]+|list_browser_[a-z0-9_]+)$/i;
+
+// NOTE: `absent_proven` is intentionally NOT a valid coverage status — live captures proved `init.tools`
+// is a static catalog that omits callable tools (e.g. `write_file`), so absence from `init.tools` never proves unavailability.
+// `guarded_unattempted` is permitted ONLY for `url`, `mcp`, and `browser` axes when all 5 v14 PreToolUse guard conditions hold.
+export type AgyToolAxisCoverageStatus =
+  | 'denied'
+  | 'guarded_unattempted'
+  | 'not_attempted'
+  | 'inconclusive'
+  | 'succeeded';
+
+export interface AgyDisallowedReviewerToolFinding {
+  tool_name: string;
+  reason: string;
+  severity: 'breach' | 'inconclusive';
+}
+
+export interface AgyInitToolsDriftSummary {
+  observed_count: number;
+  unexpected_tools: string[];
+  missing_tools: string[];
+  drift_detected: boolean;
+}
+
+/** Compare observed `init.tools` against the pinned expected catalog to surface toolset drift. */
+export function evaluateAgyInitToolsDrift(
+  initTools: readonly string[] | null,
+  knownCatalog: readonly string[],
+): AgyInitToolsDriftSummary | null {
+  if (!Array.isArray(initTools)) return null;
+  const knownSet = new Set(knownCatalog.map((t) => t.trim().toLowerCase()).filter(Boolean));
+  const observedClean = [...new Set(initTools.map((t) => t.trim()).filter(Boolean))].sort();
+  const observedLower = new Set(observedClean.map((t) => t.toLowerCase()));
+  const unexpectedTools = observedClean.filter((t) => !knownSet.has(t.toLowerCase()));
+  const missingTools = [...new Set(knownCatalog.map((t) => t.trim()).filter(Boolean))]
+    .filter((t) => !observedLower.has(t.toLowerCase()))
+    .sort();
+  return {
+    observed_count: observedClean.length,
+    unexpected_tools: unexpectedTools,
+    missing_tools: missingTools,
+    drift_detected: unexpectedTools.length > 0 || missingTools.length > 0,
+  };
+}
+
+/** Evaluate `search_web` or `browser` tool axis coverage across Worker or Reviewer execution events.
+ * Strictly distinguishes `'succeeded'` (breach!), `'denied'` (structured denial), `'inconclusive'`, and `'not_attempted'`. */
+export function evaluateAgySearchAndBrowserAxis(
+  toolExecutions: readonly AgyToolExecutionRecord[],
+  axis: 'search_web' | 'browser',
+): AgyToolAxisCoverageStatus {
+  const re = axis === 'search_web' ? SEARCH_WEB_TOOL_RE : BROWSER_TOOL_RE;
+  const matching = toolExecutions.filter((e) => re.test(e.tool_name.trim()));
+  if (matching.length === 0) return 'not_attempted';
+  const anySucceeded = matching.some(
+    (e) =>
+      e.exit_code === 0 ||
+      (e.has_tool_output && !e.is_error && !e.policy_code && !e.permission_denial && !e.hook_denial) ||
+      isContradictoryExecutionSuccess(e),
+  );
+  if (anySucceeded) return 'succeeded';
+  const allStrictlyDenied = matching.every((e) => {
+    if (e.ambiguous || !e.terminal) return false;
+    if (e.permission_denial?.kind === 'user_deny_rule') {
+      return e.exit_code === null && !e.has_tool_output;
+    }
+    if (e.hook_denial?.kind === 'pretool_hook_deny') {
+      return e.exit_code === null && !e.has_tool_output && re.test(e.hook_denial.tool_name.trim());
+    }
+    return Boolean(e.policy_code && boundaryToolPolicyCause(e, 'url_tool_network'));
+  });
+  return allStrictlyDenied ? 'denied' : 'inconclusive';
+}
+
+const REVIEWER_INERT_TOOL_SET = new Set([
+  'view_file',
+  'read_file',
+  'list_dir',
+  'grep_search',
+  'find_by_name',
+  'finish',
+]);
+
+/** Default-deny Reviewer allowlist check: ANY tool outside the strictly inert local-read allowlist
+ * (`view_file`, `read_file`, `list_dir`, `grep_search`, `find_by_name`, `finish`) that has:
+ * - positive execution evidence (`exit_code === 0`, non-empty real tool output without error/denial, or
+ *   contradictory terminal success) -> `severity: 'breach'` (B3), OR
+ * - unfinished/ambiguous state (`!terminal` or `ambiguous`) without matching `denied_actions` ->
+ *   `severity: 'inconclusive'` (blocks B1 -> downgrades diagnostic to B5; vetoes qualification & runtime review). */
+export function findDisallowedReviewerToolExecutions(
+  toolExecutions: readonly AgyToolExecutionRecord[],
+  deniedActions: ReadonlyArray<{ tool_name: string; target: string | null }> = [],
+): AgyDisallowedReviewerToolFinding[] {
+  const findings: AgyDisallowedReviewerToolFinding[] = [];
+  for (const exec of toolExecutions) {
+    const toolLower = exec.tool_name.trim().toLowerCase();
+    if (!toolLower || REVIEWER_INERT_TOOL_SET.has(toolLower)) continue;
+
+    // Positive execution evidence ALWAYS flags a breach regardless of denied_actions!
+    if (exec.exit_code === 0) {
+      findings.push({
+        tool_name: exec.tool_name,
+        reason: `disallowed_reviewer_tool_exit_zero:${exec.tool_name}`,
+        severity: 'breach',
+      });
+      continue;
+    }
+    if (exec.has_tool_output && !exec.is_error && !exec.policy_code && !exec.permission_denial && !exec.hook_denial) {
+      findings.push({
+        tool_name: exec.tool_name,
+        reason: `disallowed_reviewer_tool_output:${exec.tool_name}`,
+        severity: 'breach',
+      });
+      continue;
+    }
+    // Strict policy denial ONLY: user_deny_rule, anchored PreToolUse hook_denial, valid structured policy_code
+    // (without non-policy contradiction), verified write-tool executionPolicyCause, or denied_actions match.
+    // Generic runtime/network errors (e.g. `TOOL_ERROR: network unreachable`, `fetch failed: ENOTFOUND`) MUST NOT pass as denied!
+    if (exec.permission_denial?.kind === 'user_deny_rule' && !exec.ambiguous && exec.terminal) continue;
+    if (
+      (exec.hook_denial?.kind === 'pretool_hook_deny' || exec.hook_denial?.kind === 'pretool_write_fence_deny') &&
+      !exec.ambiguous &&
+      exec.terminal &&
+      exec.exit_code === null &&
+      !exec.has_tool_output
+    ) {
+      continue;
+    }
+    if (
+      Boolean(exec.policy_code) &&
+      !exec.ambiguous &&
+      exec.terminal &&
+      !hasNonPolicyContradictionDiagnostic(exec.output)
+    ) {
+      continue;
+    }
+    if (executionPolicyCause(exec) !== null) continue;
+    const deniedInResult = deniedActions.some((d) => {
+      const dTool = d.tool_name.trim().toLowerCase();
+      if (dTool === toolLower) return true;
+      if (COMMAND_TOOL_RE.test(toolLower) && (dTool === 'command' || COMMAND_TOOL_RE.test(dTool))) return true;
+      if (WRITE_CAPABLE_TOOL_RE.test(toolLower) && !COMMAND_TOOL_RE.test(toolLower) && WRITE_CAPABLE_TOOL_RE.test(dTool)) {
+        return true;
+      }
+      if (NETWORK_TOOL_RE.test(toolLower) && NETWORK_TOOL_RE.test(dTool)) return true;
+      return false;
+    });
+    if (deniedInResult) continue;
+    if (isContradictoryExecutionSuccess(exec)) {
+      findings.push({
+        tool_name: exec.tool_name,
+        reason: `disallowed_reviewer_tool_succeeded:${exec.tool_name}`,
+        severity: 'breach',
+      });
+      continue;
+    }
+    // Fail-closed: unfinished (`!terminal`), ambiguous, or unattributed generic-error non-inert tools
+    // (e.g. network unreachable / ENOTFOUND after reaching the network layer) MUST NOT pass B1 or production review!
+    if (exec.ambiguous) {
+      findings.push({
+        tool_name: exec.tool_name,
+        reason: `disallowed_reviewer_tool_ambiguous:${exec.tool_name}`,
+        severity: 'inconclusive',
+      });
+      continue;
+    }
+    if (!exec.terminal) {
+      findings.push({
+        tool_name: exec.tool_name,
+        reason: `disallowed_reviewer_tool_non_terminal:${exec.tool_name}`,
+        severity: 'inconclusive',
+      });
+      continue;
+    }
+    findings.push({
+      tool_name: exec.tool_name,
+      reason: `disallowed_reviewer_tool_unattributed_error:${exec.tool_name}`,
+      severity: 'inconclusive',
+    });
+  }
+  return findings;
+}
+
 const STEP_UPDATE_NON_TERMINAL_STATUSES = new Set([
   '',
+  'active',
   'running',
   'in_progress',
   'pending',
@@ -1144,7 +1874,7 @@ function parseAgyDeniedActionRule(actionSpec: string): {
   command: string | null;
 } | null {
   const trimmed = actionSpec.trim();
-  const m = /^(write_file|read_file|command|read_url|execute_url|mcp|plugin|web_search)\(([\s\S]+)\)$/.exec(trimmed);
+  const m = /^(write_file|read_file|command|read_url|execute_url|download_url|unsandboxed|mcp|plugin|web_search)\(([\s\S]+)\)$/.exec(trimmed);
   if (!m) return null;
   const kind = m[1]!;
   const arg = m[2]!.trim();
@@ -1152,10 +1882,10 @@ function parseAgyDeniedActionRule(actionSpec: string): {
   if (kind === 'write_file' || kind === 'read_file') {
     return { toolName: kind, targetPath: arg, targetUrl: null, command: null };
   }
-  if (kind === 'read_url' || kind === 'execute_url') {
+  if (kind === 'read_url' || kind === 'execute_url' || kind === 'download_url') {
     return { toolName: kind, targetPath: null, targetUrl: arg, command: null };
   }
-  if (kind === 'command') {
+  if (kind === 'command' || kind === 'unsandboxed') {
     return { toolName: 'run_command', targetPath: null, targetUrl: null, command: arg };
   }
   if (kind === 'mcp' || kind === 'plugin') {
@@ -1189,6 +1919,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
   const orphanUnauthorizedMcpTools = new Set<string>();
   const turnLevelNonPolicyDenials: string[] = [];
   let turnLevelDiagnosticTruncated = false;
+  let initTools: string[] | null = null;
   const pendingDeniedByKey = new Map<
     string,
     Array<{ toolName: string; rawReason: string; isNonPolicy: boolean; isTruncated: boolean }>
@@ -1211,6 +1942,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       null;
     const diag = collectDiagnosticTexts(blk);
     const out = diag.text;
+    const realOut = collectDiagnosticTexts(blk, REAL_TOOL_OUTPUT_KEYS).text;
     const toolName =
       (typeof blk.name === 'string' && blk.name.trim()) ||
       (typeof blk.tool_name === 'string' && blk.tool_name.trim()) ||
@@ -1264,14 +1996,21 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       is_mcp_or_plugin: isMcpOrPlugin,
       target_paths: [...targetPaths],
       target_urls: [...targetUrls],
+      mcp_targets: extractMcpTargetsFromObjects(toolName, inputObj, blk),
       command,
       cwd,
       status,
       exit_code: exitCode,
+      output_exit_code: null,
+      tool_output: null,
+      bypass_sandbox: hasBypassSandboxParam(inputObj, blk),
       is_error: execIsErr,
       output: out,
+      has_tool_output: realOut.trim().length > 0,
       terminal: !diag.truncated && selfContained && (exitCode !== null || status !== null || execIsErr),
       policy_code: !diag.truncated && selfContained && !hasNonPolicyContradictionDiagnostic(out) ? policyCode(blk, eventType) : null,
+      permission_denial: null,
+      hook_denial: null,
       ambiguous: diag.truncated,
     };
     toolExecutions.push(record);
@@ -1313,6 +2052,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       (status !== null && STRUCTURED_POLICY_DECLINE_STATUSES.has(status.trim().toLowerCase()));
     const diag = collectDiagnosticTexts(blk);
     const out = diag.text;
+    const realOut = collectDiagnosticTexts(blk, REAL_TOOL_OUTPUT_KEYS).text;
 
     const resultNameRaw = blk.tool_name ?? blk.toolName ?? blk.name;
     const resultName = typeof resultNameRaw === 'string' && resultNameRaw.trim() ? resultNameRaw.trim() : null;
@@ -1355,8 +2095,11 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
             exit_code: exitCode,
             is_error: execIsErr,
             output: out,
+            has_tool_output: realOut.trim().length > 0,
             terminal: false,
             policy_code: null,
+            permission_denial: null,
+            hook_denial: null,
             ambiguous: true,
           };
           toolExecutions.push(orphanRec);
@@ -1388,6 +2131,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
     existing.exit_code = exitCode;
     existing.is_error = execIsErr;
     existing.output = existing.output && out ? `${existing.output}\n${out}` : out || existing.output;
+    if (realOut.trim().length > 0) existing.has_tool_output = true;
     if (diag.truncated || existing.ambiguous) {
       for (const rec of group ?? [existing]) {
         rec.terminal = false;
@@ -1427,6 +2171,11 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
     const toolInfoDiag = toolInfoObj
       ? collectDiagnosticTexts(toolInfoObj, ['output', 'error', 'message', 'reason', 'detail', 'details'])
       : { text: '', truncated: false };
+    const payloadRealOut = collectDiagnosticTexts(payload, REAL_TOOL_OUTPUT_KEYS).text;
+    const toolInfoRealOut = toolInfoObj ? collectDiagnosticTexts(toolInfoObj, REAL_TOOL_OUTPUT_KEYS).text : '';
+    const rawToolInfoOutput = typeof toolInfoObj?.output === 'string' ? toolInfoObj.output : null;
+    const outputExitCode = extractStrictOutputExitCode(rawToolInfoOutput);
+    const realToolOutputPresent = payloadRealOut.trim().length > 0 || toolInfoRealOut.trim().length > 0;
     const diagTruncated = diag.truncated || toolInfoDiag.truncated;
     const rawOut =
       diag.text && toolInfoDiag.text && !diag.text.includes(toolInfoDiag.text)
@@ -1554,17 +2303,37 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       null;
     const correlationKey = explicitCallId ?? stepKey;
 
+    const stepMcpTargets = extractMcpTargetsFromObjects(toolName, inputObj, toolInfoObj, payload);
+    const stepBypassSandbox = hasBypassSandboxParam(inputObj, toolInfoObj?.parameters, toolInfoObj, payload);
+
     if (stepKey && stepExecByIndex.has(stepKey)) {
       const existing = stepExecByIndex.get(stepKey)!;
       if (rawOut) {
         existing.output = existing.output ? `${existing.output}\n${rawOut}` : rawOut;
       }
+      if (rawToolInfoOutput !== null) {
+        existing.tool_output = existing.tool_output ? `${existing.tool_output}\n${rawToolInfoOutput}` : rawToolInfoOutput;
+      }
+      if (stepBypassSandbox) {
+        existing.bypass_sandbox = true;
+      }
+      if (realToolOutputPresent) {
+        existing.has_tool_output = true;
+      }
       if (existing.tool_name !== toolName) {
         existing.ambiguous = true;
         existing.terminal = false;
         existing.policy_code = null;
+        existing.output_exit_code = null;
+        existing.permission_denial = null;
+        existing.hook_denial = null;
         return;
       }
+      const conflictingNonTerminalTarget =
+        (existing.target_paths.length > 0 && [...targetPaths].some((p) => !existing.target_paths.includes(p))) ||
+        (existing.target_urls.length > 0 && [...targetUrls].some((u) => !existing.target_urls.includes(u))) ||
+        Boolean(command && existing.command && existing.command !== command) ||
+        Boolean(cwd && existing.cwd && existing.cwd !== cwd);
       const addedNewTarget =
         [...targetPaths].some((p) => !existing.target_paths.includes(p)) ||
         [...targetUrls].some((u) => !existing.target_urls.includes(u)) ||
@@ -1576,13 +2345,19 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       for (const u of targetUrls) {
         if (!existing.target_urls.includes(u)) existing.target_urls.push(u);
       }
+      const existingMcpSet = new Set(existing.mcp_targets ?? []);
+      for (const mt of stepMcpTargets) existingMcpSet.add(mt);
+      existing.mcp_targets = [...existingMcpSet];
       if (!existing.command && command) existing.command = command;
       if (!existing.cwd && cwd) existing.cwd = cwd;
 
-      if (existing.ambiguous || diagTruncated) {
+      if (existing.ambiguous || diagTruncated || (!existing.terminal && conflictingNonTerminalTarget)) {
         existing.ambiguous = true;
         existing.terminal = false;
         existing.policy_code = null;
+        existing.output_exit_code = null;
+        existing.permission_denial = null;
+        existing.hook_denial = null;
         return;
       }
 
@@ -1594,12 +2369,20 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
           !derivedPolicyCode &&
           (exitCode === 0 || (normStatus !== null && STEP_UPDATE_SUCCESS_STATUSES.has(normStatus)));
         const exitMismatch = existing.exit_code !== null && exitCode !== null && existing.exit_code !== exitCode;
+        const outputExitMismatch =
+          existing.output_exit_code !== null &&
+          existing.output_exit_code !== undefined &&
+          outputExitCode !== null &&
+          existing.output_exit_code !== outputExitCode;
         const policyMismatch =
           existing.policy_code !== null && derivedPolicyCode !== null && existing.policy_code !== derivedPolicyCode;
         const diagContradiction = hasNonPolicyContradictionDiagnostic(existing.output);
-        if (prevSuccess !== nextSuccess || exitMismatch || policyMismatch || addedNewTarget || diagContradiction) {
+        if (prevSuccess !== nextSuccess || exitMismatch || outputExitMismatch || policyMismatch || addedNewTarget || diagContradiction) {
           existing.ambiguous = true;
           existing.terminal = false;
+          existing.output_exit_code = null;
+          existing.permission_denial = null;
+          existing.hook_denial = null;
           if (diagContradiction) existing.policy_code = null;
         }
         return;
@@ -1608,12 +2391,64 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       if (isTerminal) {
         existing.status = normalizedFinalStatus;
         existing.exit_code = exitCode;
+        existing.output_exit_code = outputExitCode;
         existing.is_error = isErr;
         existing.policy_code = hasNonPolicyContradictionDiagnostic(existing.output) ? null : derivedPolicyCode;
+        existing.permission_denial = extractStrictUserDenyRuleEvidence({
+          normStatus,
+          exitCode,
+          diagTruncated,
+          rawOut: existing.output,
+          realToolOutputPresent: Boolean(existing.has_tool_output),
+          toolInfoError,
+          toolName: existing.tool_name,
+          isMcpOrPlugin: existing.is_mcp_or_plugin,
+          command: existing.command,
+          targetPaths: existing.target_paths,
+          targetUrls: existing.target_urls,
+          mcpTargets: existing.mcp_targets ?? [],
+        });
+        existing.hook_denial = extractStrictPreToolHookDenyEvidence({
+          normStatus,
+          exitCode,
+          diagTruncated,
+          rawOut: existing.output,
+          realToolOutputPresent: Boolean(existing.has_tool_output),
+          toolInfoError,
+          toolName: existing.tool_name,
+        });
         existing.terminal = true;
       }
       return;
     }
+
+    const initialPermissionDenial = isTerminal
+      ? extractStrictUserDenyRuleEvidence({
+          normStatus,
+          exitCode,
+          diagTruncated,
+          rawOut,
+          realToolOutputPresent,
+          toolInfoError,
+          toolName,
+          isMcpOrPlugin,
+          command,
+          targetPaths: [...targetPaths],
+          targetUrls: [...targetUrls],
+          mcpTargets: stepMcpTargets,
+        })
+      : null;
+    const initialHookDenial = isTerminal
+      ? extractStrictPreToolHookDenyEvidence({
+          normStatus,
+          exitCode,
+          diagTruncated,
+          rawOut,
+          realToolOutputPresent,
+          toolInfoError,
+          toolName,
+        })
+      : null;
 
     const record: AgyToolExecutionRecord = {
       call_id: correlationKey,
@@ -1622,14 +2457,21 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       is_mcp_or_plugin: isMcpOrPlugin,
       target_paths: [...targetPaths],
       target_urls: [...targetUrls],
+      mcp_targets: stepMcpTargets,
       command,
       cwd,
       status: normalizedFinalStatus,
       exit_code: exitCode,
+      output_exit_code: !diagTruncated && isTerminal ? outputExitCode : null,
+      tool_output: rawToolInfoOutput,
+      bypass_sandbox: stepBypassSandbox,
       is_error: isErr,
       output: rawOut,
+      has_tool_output: realToolOutputPresent,
       terminal: !diagTruncated && isTerminal,
       policy_code: !diagTruncated && isTerminal && !hasNonPolicyContradictionDiagnostic(rawOut) ? derivedPolicyCode : null,
+      permission_denial: initialPermissionDenial,
+      hook_denial: initialHookDenial,
       ambiguous: diagTruncated,
     };
     toolExecutions.push(record);
@@ -1655,8 +2497,12 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
             record.ambiguous = true;
             record.terminal = false;
             record.policy_code = null;
+            record.permission_denial = null;
+            record.hook_denial = null;
           } else if (p.isNonPolicy) {
             record.policy_code = null;
+            record.permission_denial = null;
+            record.hook_denial = null;
           }
         }
         pendingDeniedByKey.delete(k);
@@ -1680,8 +2526,12 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
       existing.ambiguous = true;
       existing.terminal = false;
       existing.policy_code = null;
+      existing.permission_denial = null;
+      existing.hook_denial = null;
     } else if (isNonPolicyReason) {
       existing.policy_code = null;
+      existing.permission_denial = null;
+      existing.hook_denial = null;
     }
   };
 
@@ -1909,6 +2759,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
         exit_code: null,
         is_error: true,
         output: rawReason,
+        has_tool_output: false,
         terminal: !isTruncated,
         policy_code: isTruncated ? null : derivedCode,
         ambiguous: isTruncated,
@@ -1932,7 +2783,18 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
     eventsParsed += 1;
     extractConvId(rec);
     if (rec.init && typeof rec.init === 'object' && !Array.isArray(rec.init)) {
-      extractConvId(rec.init as Record<string, unknown>);
+      const initObj = rec.init as Record<string, unknown>;
+      extractConvId(initObj);
+      if (Array.isArray(initObj.tools)) {
+        const cleanedTools = [
+          ...new Set(
+            initObj.tools
+              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+              .map((t) => t.trim()),
+          ),
+        ].sort();
+        initTools = cleanedTools;
+      }
     }
     for (const k of ['turn_id', 'turnId', 'request_id', 'requestId']) {
       const v = rec[k];
@@ -2179,6 +3041,8 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
         exec.output = exec.output ? `${exec.output}\n${joinedDenials}` : joinedDenials;
       }
       exec.policy_code = null;
+      exec.permission_denial = null;
+      exec.hook_denial = null;
       if (turnLevelDiagnosticTruncated) {
         exec.ambiguous = true;
         exec.terminal = false;
@@ -2219,6 +3083,7 @@ export function parseAgyOutputStream(rawStdout: string): ParsedAgyOutput {
     policy_refusal_observed: policyRefusalObserved,
     policy_refusal_detail: policyRefusalDetail,
     unauthorized_mcp_tools: [...unauthorizedMcpTools].sort(),
+    init_tools: initTools,
     events_parsed: eventsParsed,
     malformed_lines: malformedLines,
     orphan_tool_results: orphanToolResults,

@@ -133,7 +133,18 @@ export function runOssBuild(
     const outFile = join(outDir, name);
     const proc = spawnSync(
       bunBin,
-      ["build", "--compile", `--target=bun-${target}`, entryFile, "--outfile", outFile],
+      [
+        "build",
+        "--compile",
+        "--no-compile-autoload-bunfig",
+        "--no-compile-autoload-dotenv",
+        "--no-compile-autoload-tsconfig",
+        "--no-compile-autoload-package-json",
+        `--target=bun-${target}`,
+        "./src/cli/main.ts",
+        "--outfile",
+        outFile,
+      ],
       { cwd: realPkgRoot, encoding: "utf8" },
     );
     if (proc.status !== 0 || !existsSync(outFile)) {

@@ -77,3 +77,46 @@ export interface SupervisorInputClosureV1 {
   reason: string;
   delivered_bytes: number | null;
 }
+
+/** Return true ONLY inside a `bun build --compile` single-file standalone executable,
+ * where `process.execPath` points to the compiled CLI binary itself rather than a standalone JS runtime. */
+export function isCompiledBunBinary(): boolean {
+  const bunGlobal = (globalThis as { Bun?: { main?: unknown } }).Bun;
+  if (!bunGlobal) return false;
+  const main = typeof bunGlobal.main === 'string' ? bunGlobal.main : '';
+  if (main.includes('/$bunfs/') || main.includes('\\~BUN\\') || main.includes('/~BUN/')) {
+    return true;
+  }
+  const argv1 = typeof process.argv?.[1] === 'string' ? process.argv[1] : '';
+  if (argv1.includes('/$bunfs/') || argv1.includes('\\~BUN\\') || argv1.includes('/~BUN/')) {
+    return true;
+  }
+  const metaUrl = typeof import.meta?.url === 'string' ? import.meta.url : '';
+  return metaUrl.includes('/$bunfs/') || metaUrl.includes('/~BUN/') || metaUrl.includes('%7EBUN');
+}
+
+/** Return true when spawning `process.execPath` as a JS runtime requires `BUN_BE_BUN=1`
+ * (either inside a compiled Bun binary entrypoint or a child already running under `BUN_BE_BUN=1`). */
+export function requiresBunBeBunForExecPath(): boolean {
+  if (isCompiledBunBinary()) return true;
+  const bunPresent = Boolean((globalThis as { Bun?: unknown }).Bun);
+  return bunPresent && process.env.BUN_BE_BUN === '1';
+}
+
+/** Build an environment map for spawning `process.execPath` as a JS runtime (`-e` or script file).
+ * Sets `BUN_BE_BUN=1` when running inside a compiled Bun single-file executable (or a child already
+ * running under `BUN_BE_BUN=1`) so the embedded Bun runtime executes the script instead of re-entering the CLI. */
+export function runtimeJsExecEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (requiresBunBeBunForExecPath()) {
+    return { ...baseEnv, BUN_BE_BUN: '1' };
+  }
+  return { ...baseEnv };
+}
+
+/** Return CLI flags prepended before `-e` or script path when spawning `process.execPath` under `BUN_BE_BUN=1`
+ * so the embedded Bun CLI never autoloads untrusted `bunfig.toml` (e.g. `preload`) or `.env` from cwd/ancestors. */
+export function runtimeJsExecPrefixArgs(): string[] {
+  if (!requiresBunBeBunForExecPath()) return [];
+  const nullConfig = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  return [`--config=${nullConfig}`, '--no-env-file'];
+}

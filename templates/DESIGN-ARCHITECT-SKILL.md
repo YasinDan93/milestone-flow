@@ -57,6 +57,7 @@ Once Stages 1–4 are agreed:
    - **Cross-platform container image (Linux/Windows)**: If checks will run on Linux or Windows, include top-level `check_runtime: { "container_image": "<repo>@sha256:<64-hex>" }` (or note that the Owner can pass `--check-image` at review time).
    - **Explicit budget**: Set a sensible integer `budget_limit_units` (`>=` write card count + rework headroom).
    - **Zero secrets & zero reviewer overrides**: Never embed tokens/keys; never set `internal_reviewer_adapter_id` or `external_reviewer_adapter_id` in manual-mode plans.
+   - **Atomic bilingual content (for non-English users)**: When authoring for a non-English locale (e.g., `zh-CN`), declare `"design_content_languages": ["en", "zh-CN"]` and populate `localized["zh-CN"]` atomically on the **milestone, every package, and every card** (`title`, `initial_prompt`, and `review_prompt` when present). Workers and reviewers always consume the English baseline; partial translation is rejected fail-closed (`bilingual_incomplete`).
 3. **Validate before handing to the Owner**:
    ```sh
    milestone-flow plan validate --plan /abs/path/to/plan.json --workspace /abs/path/to/repo
