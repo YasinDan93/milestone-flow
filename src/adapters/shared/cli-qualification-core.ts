@@ -120,7 +120,7 @@ export async function drainDetachedProbeProcessGroup(input: {
   controlRoot: string | null;
   inspectProcess: typeof inspectProcessBirth;
   graceMs?: number;
-}): Promise<{ had_survivors: boolean; drained: boolean }> {
+}): Promise<{ had_survivors: boolean; drained: boolean; spared_pid_mismatch?: boolean }> {
   if (process.platform === 'win32' || !Number.isSafeInteger(input.pid) || input.pid <= 1) {
     return { had_survivors: false, drained: true };
   }
@@ -135,15 +135,18 @@ export async function drainDetachedProbeProcessGroup(input: {
   if (!groupAlive()) {
     return { had_survivors: false, drained: true };
   }
-  const verifyOwnershipBeforeSignal = (): boolean => {
-    if (!input.savedBirth) return false;
+  const verifyOwnershipBeforeSignal = (): { matched: boolean; mismatched: boolean } => {
+    if (!input.savedBirth) return { matched: false, mismatched: false };
     const observed = input.inspectProcess(input.pid, input.controlRoot);
-    if (observed.unverified) return false;
-    if (observed.absent) return input.isChildExited();
-    return Boolean(observed.identity && matchesPersistedProcessIdentity(observed.identity, input.savedBirth));
+    if (observed.unverified) return { matched: false, mismatched: false };
+    if (observed.absent) return { matched: input.isChildExited(), mismatched: false };
+    if (!observed.identity) return { matched: false, mismatched: false };
+    const same = matchesPersistedProcessIdentity(observed.identity, input.savedBirth);
+    return { matched: same, mismatched: !same };
   };
-  if (!verifyOwnershipBeforeSignal()) {
-    return { had_survivors: true, drained: false };
+  const preCheck = verifyOwnershipBeforeSignal();
+  if (!preCheck.matched) {
+    return { had_survivors: true, drained: false, spared_pid_mismatch: preCheck.mismatched };
   }
   const signalGroup = (sig: NodeJS.Signals): void => {
     try {
@@ -159,8 +162,9 @@ export async function drainDetachedProbeProcessGroup(input: {
     await new Promise((r) => setTimeout(r, 25));
   }
   if (groupAlive()) {
-    if (!verifyOwnershipBeforeSignal()) {
-      return { had_survivors: true, drained: false };
+    const killCheck = verifyOwnershipBeforeSignal();
+    if (!killCheck.matched) {
+      return { had_survivors: true, drained: false, spared_pid_mismatch: killCheck.mismatched };
     }
     signalGroup('SIGKILL');
     const killDeadline = Date.now() + 500;
@@ -168,7 +172,7 @@ export async function drainDetachedProbeProcessGroup(input: {
       await new Promise((r) => setTimeout(r, 25));
     }
   }
-  return { had_survivors: true, drained: !groupAlive() };
+  return { had_survivors: true, drained: !groupAlive(), spared_pid_mismatch: false };
 }
 
 export interface BoundedCliRunResult {
@@ -374,9 +378,44 @@ export async function verifyLocalProcessTreeSupervision(
   const probeDir = realpathSync(mkdtempSync(join(tmpdir(), 'mf-cli-sup-probe-')));
   const pidFile = join(probeDir, 'gc.pid');
   const pidTmp = `${pidFile}.tmp`;
+  const requireBirth = process.platform !== 'win32';
+  const safeInspect = (pid: number): ReturnType<typeof inspectProcessBirth> => {
+    try {
+      return inspectFn(pid, controlRoot);
+    } catch {
+      return { identity: null, absent: false, unverified: true };
+    }
+  };
+  let childRef: ReturnType<typeof spawn> | null = null;
+  let childPid = 0;
+  let gcPid = 0;
+  let savedBirth: PersistedProcessIdentity | null = null;
+  let gcBirth: PersistedProcessIdentity | null = null;
+  let gcDead = false;
+  let birthInspectFailed = false;
+  const trySafeKillGrandchild = (): void => {
+    if (gcDead || !(Number.isSafeInteger(gcPid) && gcPid > 1)) return;
+    if (requireBirth) {
+      if (!gcBirth) return;
+      const observed = safeInspect(gcPid);
+      if (observed.absent) {
+        gcDead = true;
+        return;
+      }
+      if (observed.unverified || !observed.identity || !matchesPersistedProcessIdentity(observed.identity, gcBirth)) {
+        return;
+      }
+    }
+    try {
+      process.kill(gcPid, 'SIGKILL');
+    } catch {
+      /* ignore ESRCH */
+    }
+    gcDead = true;
+  };
   try {
     const prefixArgs = runtimeJsExecPrefixArgs();
-    const gcArgv = [...prefixArgs, '-e', 'setInterval(() => {}, 1000)'];
+    const gcArgv = [...prefixArgs, '-e', 'setTimeout(() => process.exit(0), 15000); setInterval(() => {}, 1000);'];
     const child = spawn(
       process.execPath,
       [
@@ -384,6 +423,7 @@ export async function verifyLocalProcessTreeSupervision(
         '-e',
         `const fs = require('node:fs');
 const { spawn } = require('node:child_process');
+setTimeout(() => process.exit(0), 15000);
 const gc = spawn(process.execPath, ${JSON.stringify(gcArgv)}, { stdio: 'ignore' });
 fs.writeFileSync(${JSON.stringify(pidTmp)}, String(gc.pid));
 fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)});
@@ -397,40 +437,67 @@ setInterval(() => {}, 1000);`,
         stdio: 'ignore',
       },
     );
-    const childPid = child.pid ?? 0;
+    childRef = child;
+    childPid = child.pid ?? 0;
     if (!Number.isSafeInteger(childPid) || childPid <= 1) {
       return { launched_pid: 0, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
     }
-    const savedBirth = inspectFn(childPid, controlRoot).identity;
+    child.unref();
+    savedBirth = safeInspect(childPid).identity;
+    if (requireBirth && !savedBirth) {
+      birthInspectFailed = true;
+      return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
+    }
     const waitDeadline = Date.now() + 3000;
-    let gcPid = 0;
     while (Date.now() < waitDeadline) {
       if (existsSync(pidFile)) {
         const parsed = Number(readFileSync(pidFile, 'utf8').trim());
         if (Number.isSafeInteger(parsed) && parsed > 1) {
           gcPid = parsed;
+          gcBirth = safeInspect(gcPid).identity;
           break;
         }
       }
       await new Promise((r) => setTimeout(r, 20));
     }
+    if (gcPid > 1 && requireBirth && !gcBirth) {
+      birthInspectFailed = true;
+      return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
+    }
     if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
-      await terminateProcessTree(childPid, 1000);
+      if (savedBirth) {
+        await drainDetachedProbeProcessGroup({
+          pid: childPid,
+          isChildExited: () => child.exitCode !== null || child.signalCode !== null,
+          savedBirth,
+          controlRoot,
+          inspectProcess: safeInspect,
+          graceMs: 1000,
+        });
+      } else if (!requireBirth) {
+        await terminateProcessTree(childPid, 1000);
+      }
       return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
     }
 
     let mismatchSpared = true;
     if (savedBirth) {
-      const forged = { ...savedBirth, start_sec: String(Math.max(1, Number(savedBirth.start_sec) - 3600)) };
+      const forged = {
+        ...savedBirth,
+        start_sec: String(Math.max(1, Number(savedBirth.start_sec) - 3600)),
+        ...(typeof savedBirth.start_ticks === 'string' && /^[0-9]+$/.test(savedBirth.start_ticks)
+          ? { start_ticks: (BigInt(savedBirth.start_ticks) + 1n).toString() }
+          : {}),
+      };
       const spared = await drainDetachedProbeProcessGroup({
         pid: childPid,
         isChildExited: () => child.exitCode !== null || child.signalCode !== null,
         savedBirth: forged,
         controlRoot,
-        inspectProcess: inspectFn,
+        inspectProcess: safeInspect,
         graceMs: 200,
       });
-      mismatchSpared = !spared.drained;
+      mismatchSpared = Boolean(spared.spared_pid_mismatch && !spared.drained);
     }
 
     const drained = savedBirth
@@ -439,12 +506,11 @@ setInterval(() => {}, 1000);`,
           isChildExited: () => child.exitCode !== null || child.signalCode !== null,
           savedBirth,
           controlRoot,
-          inspectProcess: inspectFn,
+          inspectProcess: safeInspect,
           graceMs: 1500,
         })
       : { had_survivors: true, drained: await terminateProcessTree(childPid, 1500) };
 
-    let gcDead = false;
     const reapDeadline = Date.now() + 800;
     while (Date.now() < reapDeadline) {
       try {
@@ -455,17 +521,39 @@ setInterval(() => {}, 1000);`,
         break;
       }
     }
+    const gcExitedCleanly = gcDead;
     if (!gcDead) {
-      try { process.kill(gcPid, 'SIGKILL'); } catch { /* ignore */ }
+      trySafeKillGrandchild();
     }
     return {
       launched_pid: childPid,
-      process_tree_supervision_verified: Boolean(drained.drained && gcDead),
-      birth_identity_cancel_verified: Boolean(mismatchSpared && drained.drained && gcDead),
+      process_tree_supervision_verified: Boolean(drained.drained && gcExitedCleanly),
+      birth_identity_cancel_verified: Boolean(mismatchSpared && drained.drained && gcExitedCleanly),
     };
   } catch {
     return { launched_pid: 0, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
   } finally {
+    if (!birthInspectFailed && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
+      try {
+        if (savedBirth) {
+          await drainDetachedProbeProcessGroup({
+            pid: childPid,
+            isChildExited: () => childRef!.exitCode !== null || childRef!.signalCode !== null,
+            savedBirth,
+            controlRoot,
+            inspectProcess: safeInspect,
+            graceMs: 500,
+          });
+        } else if (!requireBirth) {
+          await terminateProcessTree(childPid, 500);
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (!gcDead) {
+      trySafeKillGrandchild();
+    }
     try { rmSync(probeDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
 }

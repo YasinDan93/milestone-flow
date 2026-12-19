@@ -2,7 +2,6 @@
 // and safe host-verified changed-file context builder for tool-less CLI reviewers.
 // Pure erasable TypeScript; works uniformly across macOS, Linux, and Windows.
 
-import { spawnSync } from 'node:child_process';
 import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { terminateProcessTree } from '../../adapters/codex/codex-worker-parsing.ts';
@@ -188,27 +187,11 @@ export function resolveCrossOsExecutable(
   return null;
 }
 
-/** Cross-platform process-tree terminator (POSIX negative-PID process group + Windows `taskkill /T /F`). */
-export async function terminateCrossOsProcessTree(pid: number | undefined): Promise<void> {
-  if (!pid || !Number.isSafeInteger(pid) || pid <= 1) return;
-  if (process.platform === 'win32') {
-    try {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        timeout: 5000,
-        windowsHide: true,
-      });
-      return;
-    } catch {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        /* ignore ESRCH */
-      }
-      return;
-    }
-  }
-  await terminateProcessTree(pid);
+/** Cross-platform process-tree terminator (POSIX negative-PID process group + Windows System32 `taskkill.exe /T /F`).
+ * Returns `true` only when full process-tree termination was confirmed, and `false` fail-closed otherwise. */
+export async function terminateCrossOsProcessTree(pid: number | undefined, graceMs = 1500): Promise<boolean> {
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 1) return true;
+  return await terminateProcessTree(pid, graceMs);
 }
 
 /** Prepare OS-appropriate isolation for a CLI reviewer:

@@ -13,6 +13,7 @@ import {
   assessGrokAutonomousVersion,
   type AutonomousVersionAssessment,
 } from '../autonomous-version-matrix.ts';
+import { resolveWindowsSystem32Exe } from '../codex/codex-worker-parsing.ts';
 
 export type CliDialectUsageMode = 'anthropic_distinct' | 'inclusive_input' | 'plain_none';
 export type CliDialectPromptDelivery = 'stdin' | 'prompt_file';
@@ -350,6 +351,78 @@ export function parseToollessStreamJsonOutput(
   };
 }
 
+export interface WindowsBatchWrappedCommand {
+  readonly command: string;
+  readonly argv: string[];
+  readonly windowsVerbatimArguments: boolean;
+}
+
+const WINDOWS_BATCH_EXT_RE = /\.(?:cmd|bat)$/i;
+const WINDOWS_SAFE_BARE_ARG_RE = /^[A-Za-z0-9._:/-]+$/;
+const WINDOWS_SAFE_JSON_QUOTED_ARG_RE = /^[A-Za-z0-9_{}:."/-]+$/;
+const WINDOWS_VALID_COMSPEC_RE = /^[A-Za-z]:\\[^"\0\r\n%!]+\\cmd\.exe$/i;
+
+/** Wrap `.cmd`/`.bat` invocations on Windows through absolute `cmd.exe /d /v:off /s /c` with strict
+ * metacharacter and balanced-quote validation plus `windowsVerbatimArguments: true` (Node 22/24
+ * CVE-2024-27980 rejects direct `spawn(..., { shell: false })` on batch files with `EINVAL`). */
+export function wrapWindowsBatchCommand(
+  command: string,
+  argv: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): WindowsBatchWrappedCommand {
+  if (platform !== 'win32' || !WINDOWS_BATCH_EXT_RE.test(command)) {
+    return { command, argv: [...argv], windowsVerbatimArguments: false };
+  }
+  if (/[\x00-\x1f\x7f"%!]/.test(command) || command.endsWith('\\')) {
+    throw new ProtocolError('INVALID_ARGUMENT', 'Refusing Windows batch executable path containing unsafe characters.');
+  }
+  const encodedArgs: string[] = [];
+  for (const arg of argv) {
+    if (/[\x00-\x1f\x7f%!]/.test(arg)) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'Refusing Windows batch argument containing unsafe control or expansion characters.');
+    }
+    if (arg.length === 0) {
+      encodedArgs.push('""');
+    } else if (WINDOWS_SAFE_BARE_ARG_RE.test(arg)) {
+      encodedArgs.push(arg);
+    } else if (arg.includes('"')) {
+      let quoteCount = 0;
+      for (let i = 0; i < arg.length; i += 1) {
+        if (arg[i] === '"') quoteCount += 1;
+      }
+      if (quoteCount % 2 !== 0 || !WINDOWS_SAFE_JSON_QUOTED_ARG_RE.test(arg)) {
+        throw new ProtocolError(
+          'INVALID_ARGUMENT',
+          'Refusing Windows batch argument containing unbalanced quotes or unsafe characters.',
+        );
+      }
+      const escaped = arg.replaceAll('"', '\\"');
+      encodedArgs.push(`"${escaped}"`);
+    } else {
+      const escaped = arg.replace(/(\\+)$/, '$1$1');
+      encodedArgs.push(`"${escaped}"`);
+    }
+  }
+  const rawComspec = env.ComSpec ?? env.COMSPEC ?? (platform === process.platform ? process.env.ComSpec : undefined);
+  let comspec: string;
+  if (typeof rawComspec === 'string' && rawComspec.trim().length > 0) {
+    const trimmed = rawComspec.trim();
+    if (!WINDOWS_VALID_COMSPEC_RE.test(trimmed) || trimmed.split(/[\\/]/).includes('..')) {
+      throw new ProtocolError('INVALID_ARGUMENT', `Refusing invalid Windows ComSpec path: ${trimmed}`);
+    }
+    comspec = trimmed;
+  } else {
+    comspec = resolveWindowsSystem32Exe('cmd.exe', env);
+  }
+  const cmdLine = encodedArgs.length > 0 ? `"${command}" ${encodedArgs.join(' ')}` : `"${command}"`;
+  return {
+    command: comspec,
+    argv: ['/d', '/v:off', '/s', '/c', `"${cmdLine}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
 /** Zero-model-call offline CLI surface discovery for any declarative reviewer dialect. */
 export function discoverDialectCliSurface(
   executable: string,
@@ -359,14 +432,17 @@ export function discoverDialectCliSurface(
   cwd?: string,
 ): CliDialectSurfaceDiscovery {
   const execOffline = (argv: readonly string[]): { ok: boolean; output: string } => {
-    const plan = wrapSpawn ? wrapSpawn(argv) : { command: executable, argv: [...argv] };
+    const rawPlan = wrapSpawn ? wrapSpawn(argv) : { command: executable, argv: [...argv] };
     try {
+      const plan = wrapWindowsBatchCommand(rawPlan.command, rawPlan.argv, process.platform, env);
       const r = spawnSync(plan.command, plan.argv, {
         ...(cwd ? { cwd } : {}),
         encoding: 'utf8',
         timeout: 5000,
         env,
         shell: false,
+        ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(process.platform === 'win32' ? { windowsHide: true } : {}),
       });
       const combined = `${r.stdout ?? ''}\n${r.stderr ?? ''}`.trim();
       return { ok: !r.error && r.status === 0, output: combined };

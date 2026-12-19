@@ -365,7 +365,13 @@ export function createStandaloneHttpApp(options: { readonly bodyLimit?: number }
       if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
         throw new Error('Standalone Milestone Flow HTTP server refuses non-loopback bind addresses.');
       }
-      server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let closingServer: Server | null = null;
+      const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
+        res.once('finish', () => {
+          if (closingServer && typeof closingServer.closeIdleConnections === 'function') {
+            closingServer.closeIdleConnections();
+          }
+        });
         void (async () => {
           const method = req.method ?? 'GET';
           const rawUrl = req.url ?? '/';
@@ -397,22 +403,30 @@ export function createStandaloneHttpApp(options: { readonly bodyLimit?: number }
             rawBodyText,
             remoteAddress: req.socket.remoteAddress ?? undefined,
           });
-          res.writeHead(out.statusCode, out.headers);
+          const outHeaders = closingServer ? { ...out.headers, connection: 'close' } : out.headers;
+          res.writeHead(out.statusCode, outHeaders);
           res.end(out.body);
         })().catch(() => {
           if (!res.headersSent) {
-            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+            res.writeHead(500, {
+              'content-type': 'application/json; charset=utf-8',
+              ...(closingServer ? { connection: 'close' } : {}),
+            });
           }
           res.end(JSON.stringify({ code: 'INTERNAL_ERROR' }));
         });
       });
+      server = srv;
+      (srv as Server & { __mfMarkClosing?: () => void }).__mfMarkClosing = () => {
+        closingServer = srv;
+      };
 
       await new Promise<void>((resolveListen, rejectListen) => {
         server!.once('error', (err) => {
           server = null;
           rejectListen(err);
         });
-        server!.listen(opts.port, host, () => {
+        server!.listen({ host, port: opts.port, exclusive: true }, () => {
           server!.removeAllListeners('error');
           resolveListen();
         });
@@ -422,8 +436,9 @@ export function createStandaloneHttpApp(options: { readonly bodyLimit?: number }
     },
     async close() {
       if (server) {
-        const closing = server;
+        const closing = server as Server & { __mfMarkClosing?: () => void };
         server = null;
+        closing.__mfMarkClosing?.();
         await new Promise<void>((resolveClose) => {
           closing.close(() => resolveClose());
           if (typeof closing.closeIdleConnections === 'function') {

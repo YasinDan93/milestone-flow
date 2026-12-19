@@ -183,6 +183,7 @@ export interface ReviewIsolationEvidence {
   context_id?: string | null;
   read_deny_sandbox_applied?: boolean;
   read_deny_mechanism?: string;
+  process_tree_terminated?: boolean;
 }
 
 export interface ReviewFindingLocalization {

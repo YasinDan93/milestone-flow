@@ -1005,11 +1005,13 @@ export function mountAgyQualificationRoute(
       in_flight_map: inFlightAgyQualifications,
       notify_approved: () => hub.notifyRunApproved(),
     });
-    try {
-      await hub.probeAdapters('agy-cli');
-      await hub.probeAdapters('agy-cli-reviewer');
-    } catch {
-      // Non-fatal: receipt is persisted; subsequent probe refreshes readiness cache.
+    if (out.replayed !== true) {
+      try {
+        await hub.probeAdapters('agy-cli');
+        await hub.probeAdapters('agy-cli-reviewer');
+      } catch {
+        // Non-fatal: receipt is persisted; subsequent probe refreshes readiness cache.
+      }
     }
     return out;
   });

@@ -50,6 +50,7 @@ import {
   parseToollessStreamJsonOutput,
   registerCliReviewerDialect,
   resolveEffectiveDialectIsolationMode,
+  wrapWindowsBatchCommand,
   type CliDialectEnvContext,
   type CliDialectLaunchContext,
   type CliDialectModelOption,
@@ -58,6 +59,7 @@ import {
   type CliDialectSurfaceDiscovery,
   type CliDialectUsageMode,
   type CliReviewerDialect,
+  type WindowsBatchWrappedCommand,
 } from './cli-reviewer-dialects.ts';
 import {
   assertSafeWorkspaceDir,
@@ -80,6 +82,7 @@ export {
   parseToollessStreamJsonOutput,
   registerCliReviewerDialect,
   resolveEffectiveDialectIsolationMode,
+  wrapWindowsBatchCommand,
   type CliDialectEnvContext,
   type CliDialectLaunchContext,
   type CliDialectModelOption,
@@ -88,6 +91,7 @@ export {
   type CliDialectSurfaceDiscovery,
   type CliDialectUsageMode,
   type CliReviewerDialect,
+  type WindowsBatchWrappedCommand,
 };
 
 export type CliReviewerPreset = 'codex' | 'claude' | 'grok' | 'dialect' | 'generic';
@@ -360,6 +364,14 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
 
   const buildEnv = (): NodeJS.ProcessEnv => {
     const base = workerEnvironment(process.env);
+    if (process.platform === 'win32') {
+      for (const key of ['SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA'] as const) {
+        const v = process.env[key];
+        if (typeof v === 'string' && !v.includes('\0') && !v.includes('\n') && !v.includes('\r')) {
+          base[key] = v;
+        }
+      }
+    }
     if (options.codex_home) base.CODEX_HOME = options.codex_home;
     if (options.extra_env_keys) {
       for (const key of options.extra_env_keys) {
@@ -705,6 +717,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           };
           const rawArgv = activeDialect.build_argv(packet, launchCtx);
           const wrapped = isoSession.wrap(exe, rawArgv);
+          const launchPlan = wrapWindowsBatchCommand(wrapped.command, wrapped.argv, process.platform, dialectEnv);
 
           const beforeSnap = snapshotQualificationTreeStrict(safeWorkspace);
           if (!beforeSnap.ok) {
@@ -722,11 +735,13 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             };
           }
 
-          const child = spawn(wrapped.command, wrapped.argv, {
+          const child = spawn(launchPlan.command, launchPlan.argv, {
             cwd: safeWorkspace,
             env: dialectEnv,
             detached: process.platform !== 'win32',
             shell: false,
+            ...(launchPlan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+            ...(process.platform === 'win32' ? { windowsHide: true } : {}),
             stdio: ['pipe', 'pipe', 'pipe'],
           });
 
@@ -738,6 +753,8 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           let stderrLen = 0;
           let timedOut = false;
           let settled = false;
+          let treeDrainPromise: Promise<boolean> | null = null;
+          let finishRun: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | null = null;
 
           child.stdout?.on('data', (chunk: Buffer) => {
             if (stdoutLen + chunk.length <= maxBytes) {
@@ -757,7 +774,28 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           const timer = setTimeout(() => {
             if (!settled) {
               timedOut = true;
-              void terminateCrossOsProcessTree(child.pid);
+              treeDrainPromise = terminateCrossOsProcessTree(child.pid).then(
+                (ok) => {
+                  if (!ok && !settled) {
+                    child.stdout?.destroy();
+                    child.stderr?.destroy();
+                    child.stdin?.destroy();
+                    child.unref();
+                    finishRun?.(child.exitCode, child.signalCode);
+                  }
+                  return ok;
+                },
+                () => {
+                  if (!settled) {
+                    child.stdout?.destroy();
+                    child.stderr?.destroy();
+                    child.stdin?.destroy();
+                    child.unref();
+                    finishRun?.(child.exitCode, child.signalCode);
+                  }
+                  return false;
+                },
+              );
             }
           }, packet.timeout_seconds * 1000);
           timer.unref();
@@ -769,6 +807,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
               clearTimeout(timer);
               res({ code, signal, err });
             };
+            finishRun = finish;
             child.on('error', (err) => finish(null, null, err));
             child.on('close', (code, signal) => finish(code, signal));
             child.stdin?.on('error', () => { /* ignore early close */ });
@@ -779,10 +818,20 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             }
           });
 
+          const treeTerminated: boolean | undefined = treeDrainPromise ? await treeDrainPromise : undefined;
           const durationMs = Date.now() - startedAt;
           const afterSnap = snapshotQualificationTreeStrict(safeWorkspace);
           const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
           const rawStderr = Buffer.concat(stderrChunks).toString('utf8');
+          const timeoutIsoEvidence = {
+            mode: effectiveIsoMode,
+            ephemeral: true,
+            readonly_sandbox: true,
+            executable: exe,
+            read_deny_sandbox_applied: isoSession.sandbox_applied,
+            read_deny_mechanism: isoSession.mechanism,
+            ...(treeTerminated !== undefined ? { process_tree_terminated: treeTerminated } : {}),
+          };
 
           if (!snapshotsEqualAndValid(beforeSnap, afterSnap)) {
             return {
@@ -796,6 +845,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
               usage: null,
               duration_ms: durationMs,
               observed_cli_version: surface.version_line,
+              ...(treeTerminated !== undefined ? { isolation_evidence: timeoutIsoEvidence } : {}),
             };
           }
           if (runRes.err) {
@@ -810,20 +860,28 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
               usage: null,
               duration_ms: durationMs,
               observed_cli_version: surface.version_line,
+              ...(treeTerminated !== undefined ? { isolation_evidence: timeoutIsoEvidence } : {}),
             };
           }
           if (timedOut) {
+            const drainedOk = treeTerminated ?? false;
             return {
               review_id: packet.review_id,
               adapter_id: manifest.adapter_id,
               outcome: 'timed_out',
               fault_classification: 'environment_fault',
-              summary: `Independent review exceeded ${packet.timeout_seconds}s timeout and process tree was terminated.`,
+              summary: drainedOk
+                ? `Independent review exceeded ${packet.timeout_seconds}s timeout and process tree was terminated.`
+                : `Independent review exceeded ${packet.timeout_seconds}s timeout; process tree termination could not be confirmed.`,
               findings: [],
               raw_output_excerpt: rawStdout.slice(0, 2048),
               usage: null,
               duration_ms: durationMs,
               observed_cli_version: surface.version_line,
+              isolation_evidence: {
+                ...timeoutIsoEvidence,
+                process_tree_terminated: drainedOk,
+              },
             };
           }
           if (stdoutTruncated) {
@@ -1085,6 +1143,8 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
         const stderrChunks: Buffer[] = [];
         let timedOut = false;
         let settled = false;
+        let treeDrainPromise: Promise<boolean> | null = null;
+        let finishRun: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | null = null;
 
         child.stdout?.on('data', (chunk: Buffer) => {
           if (stdoutLen + chunk.length <= maxBytes) {
@@ -1099,7 +1159,28 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
         const timer = setTimeout(() => {
           if (!settled) {
             timedOut = true;
-            void terminateCrossOsProcessTree(child.pid);
+            treeDrainPromise = terminateCrossOsProcessTree(child.pid).then(
+              (ok) => {
+                if (!ok && !settled) {
+                  child.stdout?.destroy();
+                  child.stderr?.destroy();
+                  child.stdin?.destroy();
+                  child.unref();
+                  finishRun?.(child.exitCode, child.signalCode);
+                }
+                return ok;
+              },
+              () => {
+                if (!settled) {
+                  child.stdout?.destroy();
+                  child.stderr?.destroy();
+                  child.stdin?.destroy();
+                  child.unref();
+                  finishRun?.(child.exitCode, child.signalCode);
+                }
+                return false;
+              },
+            );
           }
         }, packet.timeout_seconds * 1000);
         timer.unref();
@@ -1111,13 +1192,16 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             clearTimeout(timer);
             res({ code, signal, err });
           };
+          finishRun = finish;
           child.on('error', (err) => finish(null, null, err));
           child.on('close', (code, signal) => finish(code, signal));
           child.stdin?.on('error', () => { /* ignore early close */ });
           child.stdin?.end(packet.prompt, 'utf8');
         });
 
+        const treeTerminated: boolean | undefined = treeDrainPromise ? await treeDrainPromise : undefined;
         const durationMs = Date.now() - startedAt;
+        const genericIsoMode = options.preset === 'codex' ? 'isolated_ephemeral_codex_cli_process' : 'isolated_cli_process';
         if (result.err) {
           return {
             review_id: packet.review_id,
@@ -1130,20 +1214,39 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             usage: null,
             duration_ms: durationMs,
             observed_cli_version: observedVersion,
+            ...(treeTerminated !== undefined
+              ? {
+                  isolation_evidence: {
+                    mode: genericIsoMode,
+                    ephemeral: true,
+                    readonly_sandbox: true,
+                    process_tree_terminated: treeTerminated,
+                  },
+                }
+              : {}),
           };
         }
         if (timedOut) {
+          const drainedOk = treeTerminated ?? false;
           return {
             review_id: packet.review_id,
             adapter_id: manifest.adapter_id,
             outcome: 'timed_out',
             fault_classification: 'environment_fault',
-            summary: `Independent review exceeded ${packet.timeout_seconds}s timeout and process tree was terminated.`,
+            summary: drainedOk
+              ? `Independent review exceeded ${packet.timeout_seconds}s timeout and process tree was terminated.`
+              : `Independent review exceeded ${packet.timeout_seconds}s timeout; process tree termination could not be confirmed.`,
             findings: [],
             raw_output_excerpt: Buffer.concat(stdoutChunks).toString('utf8').slice(0, 2048),
             usage: null,
             duration_ms: durationMs,
             observed_cli_version: observedVersion,
+            isolation_evidence: {
+              mode: genericIsoMode,
+              ephemeral: true,
+              readonly_sandbox: true,
+              process_tree_terminated: drainedOk,
+            },
           };
         }
 

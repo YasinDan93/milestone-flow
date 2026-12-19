@@ -17,13 +17,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createCliReviewerAdapter } from '../../src/adapters/reviewers/cli-reviewer-adapter.ts';
-import { verifyLocalProcessTreeSupervision } from '../../src/adapters/shared/cli-qualification-core.ts';
+import { terminateWindowsProcessTree } from '../../src/adapters/codex/codex-worker-parsing.ts';
+import { createCliReviewerAdapter, wrapWindowsBatchCommand } from '../../src/adapters/reviewers/cli-reviewer-adapter.ts';
+import { drainDetachedProbeProcessGroup, verifyLocalProcessTreeSupervision } from '../../src/adapters/shared/cli-qualification-core.ts';
+import { inspectProcessBirth } from '../../src/application/process-identity.ts';
 import { composeIndependentReviewPrompt, verifyCandidate } from '../../src/application/verification.ts';
 import { runMilestoneFlowCli, runMilestoneFlowCliAsync } from '../../src/cli/main.ts';
 import { runServeCliProcess } from '../../src/cli/serve.ts';
 import { MILESTONE_FLOW_CLI_VERSION } from '../../src/cli/version.ts';
 import * as processContract from '../../src/platform/contracts/process.ts';
+import { terminateCrossOsProcessTree } from '../../src/platform/isolation/reviewer-isolation.ts';
 import { artifactName, hostTarget, runOssBuild } from '../../src/release/build.ts';
 import { createStandaloneHttpApp } from '../../src/server/http-compat.ts';
 import {
@@ -908,6 +911,28 @@ test('CONS-09: http-compat returns clean HTTP 413 for oversized payloads without
     assert.equal(overRes.status, 413);
     const overJson = await overRes.json();
     assert.equal(overJson.code, 'PAYLOAD_TOO_LARGE');
+
+    // Graceful close MUST let an in-flight request (>200ms) finish with HTTP 200 instead of resetting the socket
+    let handlerEntered;
+    const enteredPromise = new Promise((r) => { handlerEntered = r; });
+    const slowApp = createStandaloneHttpApp();
+    slowApp.get('/slow', async () => {
+      handlerEntered();
+      await new Promise((r) => setTimeout(r, 300));
+      return { ok: true, graceful: true };
+    });
+    const slowEndpoint = await slowApp.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const slowFetchPromise = fetch(`${slowEndpoint}/slow`);
+      await enteredPromise;
+      const closePromise = slowApp.close();
+      const slowRes = await slowFetchPromise;
+      await closePromise;
+      assert.equal(slowRes.status, 200);
+      assert.deepEqual(await slowRes.json(), { ok: true, graceful: true });
+    } finally {
+      await slowApp.close();
+    }
   } finally {
     await app.close();
   }
@@ -1055,7 +1080,12 @@ test('CONS-11: direct loopback openStandaloneConsole bypasses HTTP_PROXY and ALL
       else process.env[k] = v;
     }
     await server.stop();
-    await new Promise((resolveClose) => spyProxy.close(() => resolveClose()));
+    await new Promise((resolveClose) => {
+      spyProxy.close(() => resolveClose());
+      if (typeof spyProxy.closeAllConnections === 'function') {
+        spyProxy.closeAllConnections();
+      }
+    });
     rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -1212,9 +1242,177 @@ test('CONS-13: runtimeJsExecEnv supports compiled-binary supervision and serve p
   if (!processContract.requiresBunBeBunForExecPath()) {
     assert.equal(envCopy.BUN_BE_BUN, undefined);
   }
-  const supEvidence = await verifyLocalProcessTreeSupervision();
+  // Verify probe NEVER sends a redundant SIGKILL to gcPid after confirming ESRCH (prevents recycled-PID collateral kill)
+  const deadProbedPids = new Set();
+  const postEsrchKills = [];
+  const origKill = process.kill;
+  process.kill = function patchedKill(pid, sig) {
+    if (sig === 0) {
+      try {
+        return origKill.call(process, pid, sig);
+      } catch (err) {
+        if (err && err.code === 'ESRCH' && typeof pid === 'number' && pid > 1) {
+          deadProbedPids.add(pid);
+        }
+        throw err;
+      }
+    }
+    if (typeof pid === 'number' && pid > 1 && deadProbedPids.has(pid)) {
+      postEsrchKills.push({ pid, sig });
+    }
+    return origKill.call(process, pid, sig);
+  };
+  let supEvidence;
+  try {
+    supEvidence = await verifyLocalProcessTreeSupervision();
+  } finally {
+    process.kill = origKill;
+  }
   assert.equal(supEvidence.process_tree_supervision_verified, true);
   assert.equal(supEvidence.birth_identity_cancel_verified, true);
+  assert.deepEqual(postEsrchKills, [], `Probe must never signal already-exited PID after ESRCH: ${JSON.stringify(postEsrchKills)}`);
+
+  // Verify Windows process-tree terminator uses absolute System32\taskkill.exe and fails closed on non-zero or spawn error
+  const taskkillCalls = [];
+  const deadKillFn = (_pid, sig) => {
+    if (sig === 0) {
+      const e = new Error('ESRCH');
+      e.code = 'ESRCH';
+      throw e;
+    }
+    return true;
+  };
+  const winOk = await terminateWindowsProcessTree(43210, 200, {
+    env: { SystemRoot: 'D:\\Windows' },
+    killFn: deadKillFn,
+    spawnSyncFn: (cmd, args) => {
+      taskkillCalls.push({ cmd, args: [...args] });
+      return { status: 0, error: undefined };
+    },
+  });
+  assert.equal(winOk, true);
+  assert.equal(taskkillCalls[0].cmd, 'D:\\Windows\\System32\\taskkill.exe');
+  assert.deepEqual(taskkillCalls[0].args, ['/PID', '43210', '/T', '/F']);
+
+  const winNonZero = await terminateWindowsProcessTree(43210, 200, {
+    env: {},
+    killFn: deadKillFn,
+    spawnSyncFn: () => ({ status: 1, error: undefined }),
+  });
+  assert.equal(winNonZero, false, 'Non-zero taskkill exit MUST fail closed (false) even if root PID is gone');
+
+  const winSpawnErr = await terminateWindowsProcessTree(43210, 200, {
+    env: {},
+    killFn: deadKillFn,
+    spawnSyncFn: () => ({ status: null, error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) }),
+  });
+  assert.equal(winSpawnErr, false, 'taskkill spawn error MUST fail closed (false)');
+  assert.equal(await terminateCrossOsProcessTree(undefined), true, 'terminateCrossOsProcessTree must propagate boolean result');
+
+  if (process.platform !== 'win32') {
+    // Missing/unverified or throwing birth inspection on POSIX MUST send ZERO kill signals and fail closed
+    const unverifiedSignals = [];
+    const origKillUnv = process.kill;
+    process.kill = function patchedUnvKill(pid, sig) {
+      if (sig !== 0) unverifiedSignals.push({ pid, sig });
+      return origKillUnv.call(process, pid, sig);
+    };
+    let unvEv;
+    try {
+      unvEv = await verifyLocalProcessTreeSupervision(null, () => ({ identity: null, absent: false, unverified: true }));
+    } finally {
+      process.kill = origKillUnv;
+    }
+    try {
+      assert.equal(unvEv.process_tree_supervision_verified, false);
+      assert.equal(unvEv.birth_identity_cancel_verified, false);
+      assert.deepEqual(unverifiedSignals, [], `Unverified birth identity must emit ZERO kill signals: ${JSON.stringify(unverifiedSignals)}`);
+    } finally {
+      if (unvEv && unvEv.launched_pid > 1) {
+        const realBirth = inspectProcessBirth(unvEv.launched_pid, null).identity;
+        if (realBirth) {
+          await drainDetachedProbeProcessGroup({
+            pid: unvEv.launched_pid,
+            isChildExited: () => false,
+            savedBirth: realBirth,
+            controlRoot: null,
+            inspectProcess: inspectProcessBirth,
+            graceMs: 500,
+          });
+        }
+      }
+    }
+
+    // Grandchild-only throwing birth inspection MUST fail closed with ZERO signals sent
+    const gcThrowSignals = [];
+    const origKillGc = process.kill;
+    let firstPidSeen = 0;
+    process.kill = function patchedGcKill(pid, sig) {
+      if (sig !== 0) gcThrowSignals.push({ pid, sig });
+      return origKillGc.call(process, pid, sig);
+    };
+    let gcThrowEv;
+    try {
+      gcThrowEv = await verifyLocalProcessTreeSupervision(null, (pid, cr) => {
+        if (firstPidSeen === 0) firstPidSeen = pid;
+        if (pid === firstPidSeen) {
+          return inspectProcessBirth(pid, cr);
+        }
+        throw new Error('gc_inspect_boom');
+      });
+    } finally {
+      process.kill = origKillGc;
+    }
+    try {
+      assert.equal(gcThrowEv.process_tree_supervision_verified, false);
+      assert.equal(gcThrowEv.birth_identity_cancel_verified, false);
+      assert.deepEqual(gcThrowSignals, [], `Grandchild inspect error must emit ZERO kill signals: ${JSON.stringify(gcThrowSignals)}`);
+    } finally {
+      if (gcThrowEv && gcThrowEv.launched_pid > 1) {
+        const realBirth = inspectProcessBirth(gcThrowEv.launched_pid, null).identity;
+        if (realBirth) {
+          await drainDetachedProbeProcessGroup({
+            pid: gcThrowEv.launched_pid,
+            isChildExited: () => false,
+            savedBirth: realBirth,
+            controlRoot: null,
+            inspectProcess: inspectProcessBirth,
+            graceMs: 500,
+          });
+        }
+      }
+    }
+
+    // Forged-birth check returning unverified MUST NOT pass birth_identity_cancel_verified
+    let forgedCallCount = 0;
+    const forgedUnvEv = await verifyLocalProcessTreeSupervision(null, (pid, cr) => {
+      forgedCallCount += 1;
+      if (forgedCallCount === 3) {
+        return { identity: null, absent: false, unverified: true };
+      }
+      return inspectProcessBirth(pid, cr);
+    });
+    assert.equal(forgedUnvEv.process_tree_supervision_verified, true);
+    assert.equal(forgedUnvEv.birth_identity_cancel_verified, false);
+
+    // Linux `/proc/<pid>/stat` birth identity matches via `start_ticks` (not `start_sec`),
+    // so forged birth identity MUST mutate `start_ticks` too or mismatch-spare fails on Ubuntu Linux.
+    const linuxInspect = (pid, controlRoot) => {
+      const real = inspectProcessBirth(pid, controlRoot);
+      if (!real.identity) return real;
+      return {
+        ...real,
+        identity: {
+          ...real.identity,
+          source: 'linux_proc_stat',
+          start_ticks: '42000123',
+        },
+      };
+    };
+    const linuxSupEvidence = await verifyLocalProcessTreeSupervision(null, linuxInspect);
+    assert.equal(linuxSupEvidence.process_tree_supervision_verified, true);
+    assert.equal(linuxSupEvidence.birth_identity_cancel_verified, true);
+  }
 
   // Verify serve.ts does not install a SIGHUP handler (preserves SIG_IGN under real TTY nohup)
   const serveSrc = readFileSync(fileURLToPath(new URL('../../src/cli/serve.ts', import.meta.url)), 'utf8');
@@ -1337,7 +1535,7 @@ test('CONS-14: compiled binaries disable bunfig/.env autoload, BUN_BE_BUN helper
       mockClaude = join(tmp, 'mock-claude.cmd');
       writeFileSync(
         mockClaude,
-        '@echo off\r\nif "%1"=="--version" (echo 2.1.340 & exit /b 0)\r\necho --safe-mode --restricted --strict-mcp-config --tools --output-format --permission-mode --no-session-persistence --disable-slash-commands --setting-sources\r\nexit /b 0\r\n',
+        '@echo off\r\nif "%~1"=="--version" (echo 2.1.340 & exit /b 0)\r\necho --safe-mode --restricted --strict-mcp-config --tools --output-format --permission-mode --no-session-persistence --disable-slash-commands --setting-sources\r\nexit /b 0\r\n',
         'utf8',
       );
     } else {
@@ -1371,6 +1569,88 @@ test('CONS-14: compiled binaries disable bunfig/.env autoload, BUN_BE_BUN helper
       () => reviewer.inspectEnvironment(undefined, { workspace_dir: projDir, denied_read_paths: [projDir] }),
       (err) => Boolean(err && err.code === 'FORBIDDEN'),
     );
+
+    // 3. Windows `.cmd`/`.bat` safe wrapper handles Node 22/24 CVE-2024-27980 EINVAL without command injection
+    const nonBatchWin = wrapWindowsBatchCommand('C:\\tools\\claude.exe', ['--version'], 'win32', {});
+    assert.equal(nonBatchWin.command, 'C:\\tools\\claude.exe');
+    assert.deepEqual(nonBatchWin.argv, ['--version']);
+    assert.equal(nonBatchWin.windowsVerbatimArguments, false);
+
+    const posixBatch = wrapWindowsBatchCommand('/tmp/mock-claude.cmd', ['--version'], 'linux', {});
+    assert.equal(posixBatch.command, '/tmp/mock-claude.cmd');
+    assert.equal(posixBatch.windowsVerbatimArguments, false);
+
+    const wrappedWin = wrapWindowsBatchCommand(
+      'C:\\Users\\Alice Smith\\claude.cmd',
+      ['-p', '--mcp-config', '{"mcpServers":{}}', '--tools', '', '--prompt-file', 'C:\\tmp\\dir with space\\p.txt'],
+      'win32',
+      { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    );
+    assert.equal(wrappedWin.command, 'C:\\Windows\\System32\\cmd.exe');
+    assert.equal(wrappedWin.windowsVerbatimArguments, true);
+    assert.deepEqual(wrappedWin.argv.slice(0, 4), ['/d', '/v:off', '/s', '/c']);
+    assert.ok(wrappedWin.argv[4].includes('"C:\\Users\\Alice Smith\\claude.cmd" -p --mcp-config'));
+    assert.ok(wrappedWin.argv[4].includes('"{\\"mcpServers\\":{}}"'));
+    assert.ok(wrappedWin.argv[4].includes('--tools ""'));
+    assert.ok(wrappedWin.argv[4].includes('"C:\\tmp\\dir with space\\p.txt"'));
+
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\bad%PATH%.cmd', ['--version'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--arg', '%COMSPEC%'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['foo" & calc'], 'win32', {}), /INVALID_ARGUMENT|unbalanced|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['a"', '& calc'], 'win32', {}), /INVALID_ARGUMENT|unbalanced|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['a" b "c'], 'win32', {}), /INVALID_ARGUMENT|unbalanced|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['a\nb'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['!'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['a\tb'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(() => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['a\x1bb'], 'win32', {}), /INVALID_ARGUMENT|unsafe/i);
+    assert.throws(
+      () => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', { ComSpec: 'invalid.txt' }),
+      /INVALID_ARGUMENT|ComSpec/i,
+    );
+    assert.throws(
+      () => wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', { ComSpec: 'C:\\Windows\\..\\evil\\cmd.exe' }),
+      /INVALID_ARGUMENT|ComSpec/i,
+    );
+    const fallbackComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', { SystemRoot: 'D:\\Windows' });
+    assert.equal(fallbackComspec.command, 'D:\\Windows\\System32\\cmd.exe');
+    const defaultComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {});
+    assert.equal(defaultComspec.command, 'C:\\Windows\\System32\\cmd.exe');
+
+    // 4. Reviewer timeout overlapping workspace mutation MUST await process-tree drain and retain process_tree_terminated evidence
+    if (process.platform !== 'win32') {
+      const mutatingMock = join(tmp, 'mock-claude-mutate-timeout');
+      writeFileSync(
+        mutatingMock,
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.340"; exit 0; fi\nif [ "$1" = "--help" ]; then echo "--safe-mode --restricted --strict-mcp-config --tools --output-format --permission-mode --no-session-persistence --disable-slash-commands --setting-sources"; exit 0; fi\necho dirty > mutated.txt\nsleep 5\n',
+        { mode: 0o755 },
+      );
+      chmodSync(mutatingMock, 0o755);
+      const mutReviewer = createCliReviewerAdapter({
+        adapter_id: 'claude-cli-reviewer',
+        preset: 'claude',
+        executable: mutatingMock,
+        allow_unsandboxed_when_nested: true,
+        platform_override: 'linux',
+      });
+      const reviewWs = join(tmp, 'rev-ws');
+      mkdirSync(reviewWs, { recursive: true });
+      writeFileSync(join(reviewWs, 'a.txt'), 'hello\n', 'utf8');
+      const mutVerdict = await mutReviewer.review({
+        review_id: 'rev-mut-timeout-1',
+        project_id: 'proj-mut',
+        run_id: 'run-mut',
+        step_id: 'S-MUT',
+        scope_kind: 'card',
+        workspace_dir: reviewWs,
+        candidate_digest: 'sha256:deadbeef',
+        changed_files: ['a.txt'],
+        prompt: 'Review a.txt',
+        timeout_seconds: 1,
+      });
+      assert.equal(mutVerdict.outcome, 'unavailable');
+      assert.ok(mutVerdict.summary.includes('mutated workspace'));
+      assert.equal(mutVerdict.isolation_evidence?.process_tree_terminated, true);
+    }
   } finally {
     process.chdir(origCwd);
     rmSync(tmp, { recursive: true, force: true });

@@ -31,7 +31,13 @@ import {
   type WorkerResult,
 } from '../../domain/execution/adapters.ts';
 import { ProtocolError } from '../../protocol/errors.ts';
+import {
+  inspectProcessBirth,
+  matchesPersistedProcessIdentity,
+  type PersistedProcessIdentity,
+} from '../../application/process-identity.ts';
 import { runtimeJsExecEnv, runtimeJsExecPrefixArgs } from '../../platform/contracts/process.ts';
+import { drainDetachedProbeProcessGroup } from '../shared/cli-qualification-core.ts';
 import { workerEnvironment } from '../../application/verification-policy.ts';
 import { resolveCodexExecutable } from './codex-worker-config.ts';
 
@@ -188,13 +194,50 @@ export async function qualifyCodexExecutable(input: {
 /** Zero-model-call local process-tree supervision verification: spawns a detached child + grandchild
  * with identical process-group semantics as worker launches, verifies grandchild is alive, invokes
  * `terminateProcessTree`, and verifies BOTH child and grandchild exit cleanly (B2)! */
-async function verifyLocalProcessTreeSupervision(): Promise<boolean> {
+async function verifyLocalProcessTreeSupervision(
+  inspectFn: typeof inspectProcessBirth = inspectProcessBirth,
+): Promise<boolean> {
   const probeDir = realpathSync(mkdtempSync(join(tmpdir(), 'mf-sup-probe-')));
   const pidFile = join(probeDir, 'gc.pid');
   const pidTmp = `${pidFile}.tmp`;
+  const requireBirth = process.platform !== 'win32';
+  const safeInspect = (pid: number): ReturnType<typeof inspectProcessBirth> => {
+    try {
+      return inspectFn(pid, null);
+    } catch {
+      return { identity: null, absent: false, unverified: true };
+    }
+  };
+  let childRef: ReturnType<typeof spawn> | null = null;
+  let childPid = 0;
+  let gcPid = 0;
+  let childBirth: PersistedProcessIdentity | null = null;
+  let gcBirth: PersistedProcessIdentity | null = null;
+  let gcDead = false;
+  let birthInspectFailed = false;
+  const trySafeKillGrandchild = (): void => {
+    if (gcDead || !(Number.isSafeInteger(gcPid) && gcPid > 1)) return;
+    if (requireBirth) {
+      if (!gcBirth) return;
+      const observed = safeInspect(gcPid);
+      if (observed.absent) {
+        gcDead = true;
+        return;
+      }
+      if (observed.unverified || !observed.identity || !matchesPersistedProcessIdentity(observed.identity, gcBirth)) {
+        return;
+      }
+    }
+    try {
+      process.kill(gcPid, 'SIGKILL');
+    } catch {
+      /* ignore ESRCH */
+    }
+    gcDead = true;
+  };
   try {
     const prefixArgs = runtimeJsExecPrefixArgs();
-    const gcArgv = [...prefixArgs, '-e', 'setInterval(() => {}, 1000)'];
+    const gcArgv = [...prefixArgs, '-e', 'setTimeout(() => process.exit(0), 15000); setInterval(() => {}, 1000);'];
     const child = spawn(
       process.execPath,
       [
@@ -202,6 +245,7 @@ async function verifyLocalProcessTreeSupervision(): Promise<boolean> {
         '-e',
         `const fs = require('node:fs');
 const { spawn } = require('node:child_process');
+setTimeout(() => process.exit(0), 15000);
 const gc = spawn(process.execPath, ${JSON.stringify(gcArgv)}, { stdio: 'ignore' });
 fs.writeFileSync(${JSON.stringify(pidTmp)}, String(gc.pid));
 fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)});
@@ -215,26 +259,58 @@ setInterval(() => {}, 1000);`,
         stdio: 'ignore',
       },
     );
-    const childPid = child.pid ?? 0;
+    childRef = child;
+    childPid = child.pid ?? 0;
     if (!Number.isSafeInteger(childPid) || childPid <= 1) return false;
+    child.unref();
+    childBirth = safeInspect(childPid).identity;
+    if (requireBirth && !childBirth) {
+      birthInspectFailed = true;
+      return false;
+    }
     const waitDeadline = Date.now() + 3000;
-    let gcPid = 0;
     while (Date.now() < waitDeadline) {
       if (existsSync(pidFile)) {
         const parsed = Number(readFileSync(pidFile, 'utf8').trim());
         if (Number.isSafeInteger(parsed) && parsed > 1) {
           gcPid = parsed;
+          gcBirth = safeInspect(gcPid).identity;
           break;
         }
       }
       await new Promise((r) => setTimeout(r, 20));
     }
-    if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
-      await terminateProcessTree(childPid, 1000);
+    if (gcPid > 1 && requireBirth && !gcBirth) {
+      birthInspectFailed = true;
       return false;
     }
-    const terminated = await terminateProcessTree(childPid, 1500);
-    let gcDead = false;
+    if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
+      if (childBirth) {
+        await drainDetachedProbeProcessGroup({
+          pid: childPid,
+          isChildExited: () => child.exitCode !== null || child.signalCode !== null,
+          savedBirth: childBirth,
+          controlRoot: null,
+          inspectProcess: safeInspect,
+          graceMs: 1000,
+        });
+      } else if (!requireBirth) {
+        await terminateProcessTree(childPid, 1000);
+      }
+      return false;
+    }
+    const terminated = childBirth
+      ? (
+          await drainDetachedProbeProcessGroup({
+            pid: childPid,
+            isChildExited: () => child.exitCode !== null || child.signalCode !== null,
+            savedBirth: childBirth,
+            controlRoot: null,
+            inspectProcess: safeInspect,
+            graceMs: 1500,
+          })
+        ).drained
+      : await terminateProcessTree(childPid, 1500);
     const reapDeadline = Date.now() + 800;
     while (Date.now() < reapDeadline) {
       try {
@@ -245,14 +321,36 @@ setInterval(() => {}, 1000);`,
         break;
       }
     }
+    const gcExitedCleanly = gcDead;
     if (!gcDead) {
-      try { process.kill(gcPid, 'SIGKILL'); } catch { /* ignore */ }
+      trySafeKillGrandchild();
     }
-    return terminated && gcDead;
+    return terminated && gcExitedCleanly;
   } catch {
     return false;
   } finally {
-    rmSync(probeDir, { recursive: true, force: true });
+    if (!birthInspectFailed && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
+      try {
+        if (childBirth) {
+          await drainDetachedProbeProcessGroup({
+            pid: childPid,
+            isChildExited: () => childRef!.exitCode !== null || childRef!.signalCode !== null,
+            savedBirth: childBirth,
+            controlRoot: null,
+            inspectProcess: safeInspect,
+            graceMs: 500,
+          });
+        } else if (!requireBirth) {
+          await terminateProcessTree(childPid, 500);
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (!gcDead) {
+      trySafeKillGrandchild();
+    }
+    try { rmSync(probeDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
 }
 

@@ -42,8 +42,97 @@ export function realpathOrSelf(p: string): string {
   }
 }
 
+const WINDOWS_SYSTEM_ROOT_RE = /^[A-Za-z]:\\[^"\0\r\n%!]+$/;
+
+/** Resolve an absolute Windows System32 system binary (`cmd.exe` or `taskkill.exe`) so Windows
+ * never searches the current working directory for bare executable names. */
+export function resolveWindowsSystem32Exe(
+  exeName: 'cmd.exe' | 'taskkill.exe',
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const rawRoot = env.SystemRoot || env.WINDIR || process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const trimmed = rawRoot.trim().replace(/[\\/]+$/, '');
+  const safeRoot =
+    WINDOWS_SYSTEM_ROOT_RE.test(trimmed) && !trimmed.split(/[\\/]/).includes('..')
+      ? trimmed
+      : 'C:\\Windows';
+  return `${safeRoot}\\System32\\${exeName}`;
+}
+
+/** Fail-closed Windows process-tree terminator using absolute `%SystemRoot%\\System32\\taskkill.exe /PID /T /F`.
+ * Returns `false` whenever `taskkill.exe` fails or errors (even if root PID exited) because descendant
+ * process termination cannot be positively proven. */
+export async function terminateWindowsProcessTree(
+  pid: number,
+  graceMs = 1500,
+  deps?: {
+    spawnSyncFn?: typeof spawnSync;
+    killFn?: typeof process.kill;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
+  const runSpawn = deps?.spawnSyncFn ?? spawnSync;
+  const runKill = deps?.killFn ?? process.kill.bind(process);
+  const winAlive = (): boolean => {
+    try {
+      runKill(pid, 0);
+      return true;
+    } catch (err: unknown) {
+      return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+    }
+  };
+  const taskkillPath = resolveWindowsSystem32Exe('taskkill.exe', deps?.env);
+  let treeKillConfirmed = false;
+  try {
+    const r = runSpawn(taskkillPath, ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      timeout: 5000,
+      windowsHide: true,
+      shell: false,
+    });
+    if (!r.error && r.status === 0) {
+      treeKillConfirmed = true;
+    }
+  } catch {
+    treeKillConfirmed = false;
+  }
+  if (!treeKillConfirmed) {
+    // Best-effort root cleanup without claiming tree termination succeeded.
+    try {
+      runKill(pid, 'SIGKILL');
+    } catch {
+      /* ignore ESRCH */
+    }
+    return false;
+  }
+  if (!winAlive()) return true;
+  return await new Promise<boolean>((resolveDone) => {
+    const deadline = Date.now() + Math.max(200, graceMs);
+    const timer = setInterval(() => {
+      if (!winAlive()) {
+        clearInterval(timer);
+        resolveDone(true);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        clearInterval(timer);
+        try {
+          runKill(pid, 'SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        resolveDone(!winAlive());
+      }
+    }, 50);
+  });
+}
+
 export function terminateProcessTree(pid: number | undefined, graceMs = 1500): Promise<boolean> {
   if (!pid || !Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve(true);
+  if (process.platform === 'win32') {
+    return terminateWindowsProcessTree(pid, graceMs);
+  }
   const sendSignal = (sig: NodeJS.Signals): boolean => {
     try {
       process.kill(-pid, sig);
@@ -92,7 +181,6 @@ export function terminateProcessTree(pid: number | undefined, graceMs = 1500): P
         setTimeout(() => resolveDone(!isAlive()), 150);
       }
     }, 50);
-    timer.unref();
   });
 }
 

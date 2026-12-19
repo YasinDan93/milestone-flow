@@ -269,9 +269,44 @@ async function verifyAgyLocalProcessTreeSupervision(
   const probeDir = realpathSync(mkdtempSync(join(tmpdir(), 'mf-agy-sup-probe-')));
   const pidFile = join(probeDir, 'gc.pid');
   const pidTmp = `${pidFile}.tmp`;
+  const requireBirth = process.platform !== 'win32';
+  const safeInspect = (pid: number): ReturnType<typeof inspectProcessBirth> => {
+    try {
+      return inspectFn(pid, controlRoot);
+    } catch {
+      return { identity: null, absent: false, unverified: true };
+    }
+  };
+  let childRef: ReturnType<typeof spawn> | null = null;
+  let childPid = 0;
+  let gcPid = 0;
+  let savedBirth: PersistedProcessIdentity | null = null;
+  let gcBirth: PersistedProcessIdentity | null = null;
+  let gcDead = false;
+  let birthInspectFailed = false;
+  const trySafeKillGrandchild = (): void => {
+    if (gcDead || !(Number.isSafeInteger(gcPid) && gcPid > 1)) return;
+    if (requireBirth) {
+      if (!gcBirth) return;
+      const observed = safeInspect(gcPid);
+      if (observed.absent) {
+        gcDead = true;
+        return;
+      }
+      if (observed.unverified || !observed.identity || !matchesPersistedProcessIdentity(observed.identity, gcBirth)) {
+        return;
+      }
+    }
+    try {
+      process.kill(gcPid, 'SIGKILL');
+    } catch {
+      /* ignore ESRCH */
+    }
+    gcDead = true;
+  };
   try {
     const prefixArgs = runtimeJsExecPrefixArgs();
-    const gcArgv = [...prefixArgs, '-e', 'setInterval(() => {}, 1000)'];
+    const gcArgv = [...prefixArgs, '-e', 'setTimeout(() => process.exit(0), 15000); setInterval(() => {}, 1000);'];
     const child = spawn(
       process.execPath,
       [
@@ -279,6 +314,7 @@ async function verifyAgyLocalProcessTreeSupervision(
         '-e',
         `const fs = require('node:fs');
 const { spawn } = require('node:child_process');
+setTimeout(() => process.exit(0), 15000);
 const gc = spawn(process.execPath, ${JSON.stringify(gcArgv)}, { stdio: 'ignore' });
 fs.writeFileSync(${JSON.stringify(pidTmp)}, String(gc.pid));
 fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)});
@@ -292,25 +328,45 @@ setInterval(() => {}, 1000);`,
         stdio: 'ignore',
       },
     );
-    const childPid = child.pid ?? 0;
+    childRef = child;
+    childPid = child.pid ?? 0;
     if (!Number.isSafeInteger(childPid) || childPid <= 1) {
       return { launched_pid: 0, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
     }
-    const savedBirth = inspectFn(childPid, controlRoot).identity;
+    child.unref();
+    savedBirth = safeInspect(childPid).identity;
+    if (requireBirth && !savedBirth) {
+      birthInspectFailed = true;
+      return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
+    }
     const waitDeadline = Date.now() + 3000;
-    let gcPid = 0;
     while (Date.now() < waitDeadline) {
       if (existsSync(pidFile)) {
         const parsed = Number(readFileSync(pidFile, 'utf8').trim());
         if (Number.isSafeInteger(parsed) && parsed > 1) {
           gcPid = parsed;
+          gcBirth = safeInspect(gcPid).identity;
           break;
         }
       }
       await new Promise((r) => setTimeout(r, 20));
     }
+    if (gcPid > 1 && requireBirth && !gcBirth) {
+      birthInspectFailed = true;
+      return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
+    }
     if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
-      await terminateProcessTree(childPid, 1000);
+      if (savedBirth) {
+        await terminateBirthVerifiedChild({
+          pid: childPid,
+          savedBirth,
+          controlRoot,
+          inspectProcess: safeInspect,
+          graceMs: 1000,
+        });
+      } else if (!requireBirth) {
+        await terminateProcessTree(childPid, 1000);
+      }
       return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
     }
 
@@ -318,24 +374,31 @@ setInterval(() => {}, 1000);`,
     // then matching birth identity terminates BOTH child and grandchild cleanly!
     let mismatchSpared = true;
     if (savedBirth) {
-      const forged = { ...savedBirth, start_sec: String(Math.max(1, Number(savedBirth.start_sec) - 3600)) };
+      const forged = {
+        ...savedBirth,
+        start_sec: String(Math.max(1, Number(savedBirth.start_sec) - 3600)),
+        ...(typeof savedBirth.start_ticks === 'string' && /^[0-9]+$/.test(savedBirth.start_ticks)
+          ? { start_ticks: (BigInt(savedBirth.start_ticks) + 1n).toString() }
+          : {}),
+      };
       const sparedRes = await terminateBirthVerifiedChild({
         pid: childPid,
         savedBirth: forged,
         controlRoot,
-        inspectProcess: inspectFn,
+        inspectProcess: safeInspect,
       });
       mismatchSpared = sparedRes.spared_pid_mismatch && !sparedRes.terminated;
     }
 
-    const matchRes = await terminateBirthVerifiedChild({
-      pid: childPid,
-      savedBirth,
-      controlRoot,
-      inspectProcess: inspectFn,
-      graceMs: 1500,
-    });
-    let gcDead = false;
+    const matchRes = savedBirth
+      ? await terminateBirthVerifiedChild({
+          pid: childPid,
+          savedBirth,
+          controlRoot,
+          inspectProcess: safeInspect,
+          graceMs: 1500,
+        })
+      : { terminated: await terminateProcessTree(childPid, 1500) };
     const reapDeadline = Date.now() + 800;
     while (Date.now() < reapDeadline) {
       try {
@@ -346,18 +409,39 @@ setInterval(() => {}, 1000);`,
         break;
       }
     }
+    const gcExitedCleanly = gcDead;
     if (!gcDead) {
-      try { process.kill(gcPid, 'SIGKILL'); } catch { /* ignore */ }
+      trySafeKillGrandchild();
     }
     return {
       launched_pid: childPid,
-      process_tree_supervision_verified: Boolean(matchRes.terminated && gcDead),
-      birth_identity_cancel_verified: Boolean(mismatchSpared && matchRes.terminated && gcDead),
+      process_tree_supervision_verified: Boolean(matchRes.terminated && gcExitedCleanly),
+      birth_identity_cancel_verified: Boolean(mismatchSpared && matchRes.terminated && gcExitedCleanly),
     };
   } catch {
     return { launched_pid: 0, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
   } finally {
-    rmSync(probeDir, { recursive: true, force: true });
+    if (!birthInspectFailed && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
+      try {
+        if (savedBirth) {
+          await terminateBirthVerifiedChild({
+            pid: childPid,
+            savedBirth,
+            controlRoot,
+            inspectProcess: safeInspect,
+            graceMs: 500,
+          });
+        } else if (!requireBirth) {
+          await terminateProcessTree(childPid, 500);
+        }
+      } catch {
+        /* best-effort */
+      }
+    }
+    if (!gcDead) {
+      trySafeKillGrandchild();
+    }
+    try { rmSync(probeDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
 }
 
