@@ -39,6 +39,15 @@ export interface CodexNativeReadDenyProbeResult {
 
 const VALID_PROFILE_NAME_RE = /^[a-zA-Z0-9_-]{3,48}$/;
 
+const WINDOWS_UNC_ABS_PATH_RE = /^\\\\[^\\/?.\s][^\\/\s]*\\[^\\/?.\s][^\\/\s]*(?:[\\/]|$)/;
+
+export function isAbsoluteCrossOsPath(rawPath: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(rawPath) || WINDOWS_UNC_ABS_PATH_RE.test(rawPath);
+  }
+  return rawPath.startsWith('/');
+}
+
 function assertValidAbsoluteDenyPath(rawPath: string): string {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     throw new ProtocolError('INVALID_ARGUMENT', 'denied_read_paths entries must be non-empty absolute paths.');
@@ -46,12 +55,12 @@ function assertValidAbsoluteDenyPath(rawPath: string): string {
   if (rawPath.includes('\0') || rawPath.includes('\r') || rawPath.includes('\n')) {
     throw new ProtocolError('INVALID_ARGUMENT', 'denied_read_paths entries must not contain NUL or newline characters.');
   }
-  if (!rawPath.startsWith('/')) {
+  if (!isAbsoluteCrossOsPath(rawPath)) {
     throw new ProtocolError('INVALID_ARGUMENT', `denied_read_paths entry "${rawPath}" must be an absolute path.`);
   }
   const normalized = resolve(rawPath);
-  if (normalized === '/') {
-    throw new ProtocolError('FORBIDDEN', 'Refusing to deny filesystem root "/" directly in reviewer sandbox.');
+  if (normalized === '/' || dirname(normalized) === normalized) {
+    throw new ProtocolError('FORBIDDEN', `Refusing to deny filesystem root "${normalized}" directly in reviewer sandbox.`);
   }
   return normalized;
 }

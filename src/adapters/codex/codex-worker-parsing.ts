@@ -98,11 +98,13 @@ export async function terminateWindowsProcessTree(
     treeKillConfirmed = false;
   }
   if (!treeKillConfirmed) {
-    // Best-effort root cleanup without claiming tree termination succeeded.
-    try {
-      runKill(pid, 'SIGKILL');
-    } catch {
-      /* ignore ESRCH */
+    // Best-effort root cleanup only if still alive, without claiming tree termination succeeded.
+    if (winAlive()) {
+      try {
+        runKill(pid, 'SIGKILL');
+      } catch {
+        /* ignore ESRCH */
+      }
     }
     return false;
   }

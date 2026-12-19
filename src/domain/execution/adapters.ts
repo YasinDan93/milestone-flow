@@ -345,12 +345,22 @@ export function requireSupportedCapability(manifest: AdapterManifest, capability
   }
 }
 
+const WINDOWS_UNC_ADAPTER_PATH_RE = /^\\\\[^\\/?.\s][^\\/\s]*\\[^\\/?.\s][^\\/\s]*(?:[\\/]|$)/;
+
+function isAbsoluteAdapterPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(value) || WINDOWS_UNC_ADAPTER_PATH_RE.test(value);
+  }
+  return value.startsWith('/');
+}
+
 export function validateWorkerLaunchRequest(request: WorkerLaunchRequest): WorkerLaunchRequest {
   if (!isPlainRecord(request)) invalid('Worker launch request must be a plain object.');
   if (typeof request.attempt_id !== 'string' || !request.attempt_id.trim()) invalid('attempt_id is required.');
   if (typeof request.run_id !== 'string' || !request.run_id.trim()) invalid('run_id is required.');
   if (typeof request.project_id !== 'string' || !request.project_id.trim()) invalid('project_id is required.');
-  if (typeof request.workspace_dir !== 'string' || !request.workspace_dir.startsWith('/')) {
+  if (!isAbsoluteAdapterPath(request.workspace_dir)) {
     invalid('workspace_dir must be an absolute path.');
   }
   if (request.mode !== 'readOnly' && request.mode !== 'workspaceWrite') {
@@ -380,7 +390,7 @@ export function validateReviewPacket(packet: ReviewPacket): ReviewPacket {
   if (!['design', 'card', 'package', 'milestone', 'fault_adjudication'].includes(packet.scope_kind)) {
     invalid('Unsupported review scope_kind.');
   }
-  if (typeof packet.workspace_dir !== 'string' || !packet.workspace_dir.startsWith('/')) {
+  if (!isAbsoluteAdapterPath(packet.workspace_dir)) {
     invalid('Review workspace_dir must be an absolute path.');
   }
   if (typeof packet.prompt !== 'string' || !packet.prompt.trim()) invalid('Review prompt is required.');
@@ -391,7 +401,7 @@ export function validateReviewPacket(packet: ReviewPacket): ReviewPacket {
     invalid('Review timeout_seconds must be an integer between 1 and 7200.');
   }
   if (packet.denied_read_paths !== undefined) {
-    if (!Array.isArray(packet.denied_read_paths) || packet.denied_read_paths.some((p) => typeof p !== 'string' || !p.startsWith('/'))) {
+    if (!Array.isArray(packet.denied_read_paths) || packet.denied_read_paths.some((p) => !isAbsoluteAdapterPath(p))) {
       invalid('Review denied_read_paths must be an array of absolute path strings.');
     }
   }

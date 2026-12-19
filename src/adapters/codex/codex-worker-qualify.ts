@@ -215,6 +215,7 @@ async function verifyLocalProcessTreeSupervision(
   let gcBirth: PersistedProcessIdentity | null = null;
   let gcDead = false;
   let birthInspectFailed = false;
+  let childDrained = false;
   const trySafeKillGrandchild = (): void => {
     if (gcDead || !(Number.isSafeInteger(gcPid) && gcPid > 1)) return;
     if (requireBirth) {
@@ -286,7 +287,7 @@ setInterval(() => {}, 1000);`,
     }
     if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
       if (childBirth) {
-        await drainDetachedProbeProcessGroup({
+        const early = await drainDetachedProbeProcessGroup({
           pid: childPid,
           isChildExited: () => child.exitCode !== null || child.signalCode !== null,
           savedBirth: childBirth,
@@ -294,8 +295,9 @@ setInterval(() => {}, 1000);`,
           inspectProcess: safeInspect,
           graceMs: 1000,
         });
+        childDrained = Boolean(early.drained);
       } else if (!requireBirth) {
-        await terminateProcessTree(childPid, 1000);
+        childDrained = await terminateProcessTree(childPid, 1000);
       }
       return false;
     }
@@ -311,6 +313,7 @@ setInterval(() => {}, 1000);`,
           })
         ).drained
       : await terminateProcessTree(childPid, 1500);
+    childDrained = Boolean(terminated);
     const reapDeadline = Date.now() + 800;
     while (Date.now() < reapDeadline) {
       try {
@@ -329,7 +332,7 @@ setInterval(() => {}, 1000);`,
   } catch {
     return false;
   } finally {
-    if (!birthInspectFailed && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
+    if (!birthInspectFailed && !childDrained && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
       try {
         if (childBirth) {
           await drainDetachedProbeProcessGroup({

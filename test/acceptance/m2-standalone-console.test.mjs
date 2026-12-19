@@ -19,6 +19,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { terminateWindowsProcessTree } from '../../src/adapters/codex/codex-worker-parsing.ts';
 import { createCliReviewerAdapter, wrapWindowsBatchCommand } from '../../src/adapters/reviewers/cli-reviewer-adapter.ts';
+import { isAbsoluteCrossOsPath } from '../../src/adapters/reviewers/codex-reviewer-sandbox.ts';
 import { drainDetachedProbeProcessGroup, verifyLocalProcessTreeSupervision } from '../../src/adapters/shared/cli-qualification-core.ts';
 import { inspectProcessBirth } from '../../src/application/process-identity.ts';
 import { composeIndependentReviewPrompt, verifyCandidate } from '../../src/application/verification.ts';
@@ -1274,12 +1275,14 @@ test('CONS-13: runtimeJsExecEnv supports compiled-binary supervision and serve p
 
   // Verify Windows process-tree terminator uses absolute System32\taskkill.exe and fails closed on non-zero or spawn error
   const taskkillCalls = [];
-  const deadKillFn = (_pid, sig) => {
+  const deadSigkills = [];
+  const deadKillFn = (pid, sig) => {
     if (sig === 0) {
       const e = new Error('ESRCH');
       e.code = 'ESRCH';
       throw e;
     }
+    deadSigkills.push({ pid, sig });
     return true;
   };
   const winOk = await terminateWindowsProcessTree(43210, 200, {
@@ -1307,6 +1310,7 @@ test('CONS-13: runtimeJsExecEnv supports compiled-binary supervision and serve p
     spawnSyncFn: () => ({ status: null, error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) }),
   });
   assert.equal(winSpawnErr, false, 'taskkill spawn error MUST fail closed (false)');
+  assert.deepEqual(deadSigkills, [], 'terminateWindowsProcessTree must never send SIGKILL after ESRCH');
   assert.equal(await terminateCrossOsProcessTree(undefined), true, 'terminateCrossOsProcessTree must propagate boolean result');
 
   if (process.platform !== 'win32') {
@@ -1535,7 +1539,7 @@ test('CONS-14: compiled binaries disable bunfig/.env autoload, BUN_BE_BUN helper
       mockClaude = join(tmp, 'mock-claude.cmd');
       writeFileSync(
         mockClaude,
-        '@echo off\r\nif "%~1"=="--version" (echo 2.1.340 & exit /b 0)\r\necho --safe-mode --restricted --strict-mcp-config --tools --output-format --permission-mode --no-session-persistence --disable-slash-commands --setting-sources\r\nexit /b 0\r\n',
+        '@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.1.340\r\n  exit /b 0\r\n)\r\necho --safe-mode --restricted --strict-mcp-config --tools --output-format --permission-mode --no-session-persistence --disable-slash-commands --setting-sources\r\nexit /b 0\r\n',
         'utf8',
       );
     } else {
@@ -1615,6 +1619,24 @@ test('CONS-14: compiled binaries disable bunfig/.env autoload, BUN_BE_BUN helper
     assert.equal(fallbackComspec.command, 'D:\\Windows\\System32\\cmd.exe');
     const defaultComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {});
     assert.equal(defaultComspec.command, 'C:\\Windows\\System32\\cmd.exe');
+
+    // Cross-OS absolute path check for reviewer denied_read_paths
+    assert.equal(isAbsoluteCrossOsPath('C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\my-project', 'win32'), true);
+    assert.equal(isAbsoluteCrossOsPath('\\\\server\\share\\proj', 'win32'), true);
+    assert.equal(isAbsoluteCrossOsPath('\\\\10.0.0.5\\share\\proj', 'win32'), true);
+    assert.equal(isAbsoluteCrossOsPath('\\\\server', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\server\\', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\server\\.', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\server\\..', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\?\\C:\\proj', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('\\\\.\\COM1', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('/drive-relative', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('C:relative\\path', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('relative\\path', 'win32'), false);
+    assert.equal(isAbsoluteCrossOsPath('/tmp/my-project', 'darwin'), true);
+    assert.equal(isAbsoluteCrossOsPath('/tmp/my-project', 'linux'), true);
+    assert.equal(isAbsoluteCrossOsPath('C:\\tmp\\my-project', 'darwin'), false);
 
     // 4. Reviewer timeout overlapping workspace mutation MUST await process-tree drain and retain process_tree_terminated evidence
     if (process.platform !== 'win32') {

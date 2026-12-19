@@ -393,6 +393,7 @@ export async function verifyLocalProcessTreeSupervision(
   let gcBirth: PersistedProcessIdentity | null = null;
   let gcDead = false;
   let birthInspectFailed = false;
+  let childDrained = false;
   const trySafeKillGrandchild = (): void => {
     if (gcDead || !(Number.isSafeInteger(gcPid) && gcPid > 1)) return;
     if (requireBirth) {
@@ -466,7 +467,7 @@ setInterval(() => {}, 1000);`,
     }
     if (!(Number.isSafeInteger(gcPid) && gcPid > 1)) {
       if (savedBirth) {
-        await drainDetachedProbeProcessGroup({
+        const early = await drainDetachedProbeProcessGroup({
           pid: childPid,
           isChildExited: () => child.exitCode !== null || child.signalCode !== null,
           savedBirth,
@@ -474,8 +475,9 @@ setInterval(() => {}, 1000);`,
           inspectProcess: safeInspect,
           graceMs: 1000,
         });
+        childDrained = Boolean(early.drained);
       } else if (!requireBirth) {
-        await terminateProcessTree(childPid, 1000);
+        childDrained = await terminateProcessTree(childPid, 1000);
       }
       return { launched_pid: childPid, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
     }
@@ -510,6 +512,7 @@ setInterval(() => {}, 1000);`,
           graceMs: 1500,
         })
       : { had_survivors: true, drained: await terminateProcessTree(childPid, 1500) };
+    childDrained = Boolean(drained.drained);
 
     const reapDeadline = Date.now() + 800;
     while (Date.now() < reapDeadline) {
@@ -533,7 +536,7 @@ setInterval(() => {}, 1000);`,
   } catch {
     return { launched_pid: 0, process_tree_supervision_verified: false, birth_identity_cancel_verified: false };
   } finally {
-    if (!birthInspectFailed && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
+    if (!birthInspectFailed && !childDrained && childPid > 1 && childRef && childRef.exitCode === null && childRef.signalCode === null) {
       try {
         if (savedBirth) {
           await drainDetachedProbeProcessGroup({
