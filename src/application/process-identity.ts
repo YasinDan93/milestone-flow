@@ -496,8 +496,8 @@ export function matchesPersistedProcessIdentity(
  * - When `observed.source === saved.source`: uses exact `matchesPersistedProcessIdentity`.
  * - When `observed.source !== saved.source` (e.g. a legacy restore/qualification process persisted
  *   `ps_lstart` while the current binary observes `linux_proc_stat` or `attempt_supervisor` on the
- *   same live PID): returns `false` ONLY if `pid` or `boot_id` differs, and conservatively returns
- *   `true` on the same live PID + boot session so an active legacy lock/operation is NEVER reclaimed! */
+ *   same live PID): returns `false` if `pid` or `boot_id` differs OR `|observed.start_sec - saved.start_sec| > 5s`,
+ *   and conservatively returns `true` on the same live PID + boot session within `<= 5s` so an active lock is NEVER reclaimed! */
 export function isPersistedOwnerPotentiallyAlive(
   observed: PersistedProcessIdentity | null,
   saved: PersistedProcessIdentity,

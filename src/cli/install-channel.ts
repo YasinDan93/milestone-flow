@@ -3,7 +3,7 @@
 // Purely erasable TypeScript (Node & Bun compatible). Zero regex literals.
 
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isCompiledBunBinary } from "../platform/contracts/process.ts";
 import { MILESTONE_FLOW_CLI_VERSION } from "./version.ts";
@@ -92,16 +92,16 @@ function resolveSiblingNpmShim(
   const candidates: string[] = [];
 
   if (platform === "win32") {
-    candidates.push(join(prefixBeforeNodeModules, "milestone-flow.cmd"));
-    candidates.push(join(prefixBeforeNodeModules, "bin", "milestone-flow.cmd"));
+    candidates.push(win32.join(prefixBeforeNodeModules, "milestone-flow.cmd"));
+    candidates.push(win32.join(prefixBeforeNodeModules, "bin", "milestone-flow.cmd"));
   } else {
     const normPrefix = normalizeSlashes(prefixBeforeNodeModules);
     if (normPrefix.toLowerCase().endsWith("/lib")) {
-      candidates.push(join(dirname(prefixBeforeNodeModules), "bin", "milestone-flow"));
+      candidates.push(posix.join(posix.dirname(normPrefix), "bin", "milestone-flow"));
     }
-    candidates.push(join(prefixBeforeNodeModules, "bin", "milestone-flow"));
-    candidates.push(join(prefixBeforeNodeModules, ".bin", "milestone-flow"));
-    candidates.push(join(pkgRoot, "bin", "milestone-flow.mjs"));
+    candidates.push(posix.join(normPrefix, "bin", "milestone-flow"));
+    candidates.push(posix.join(normPrefix, ".bin", "milestone-flow"));
+    candidates.push(posix.join(normalizeSlashes(pkgRoot), "bin", "milestone-flow.mjs"));
   }
 
   for (const candidate of candidates) {
