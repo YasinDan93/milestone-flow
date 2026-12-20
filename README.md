@@ -29,13 +29,30 @@ Run `milestone-flow --version` to print the built-in version matrix.
 
 ## Installation & Safe Setup
 
-### 1. Obtain the Binary (or Run From Source)
+### 1. Install via npm, Download a Single-File Binary, or Run From Source
 
-Download the matching single-file release binary and place it at `~/.milestone-flow/bin/milestone-flow` (Windows: `%USERPROFILE%\.milestone-flow\bin\milestone-flow.exe`, `chmod +x` on macOS/Linux), or run directly from source using **Bun ≥ 1.3.14** or **Node.js ≥ 22.18** (Node 24 LTS recommended):
+Install globally from npm (**Node.js ≥ 22.18** or **Bun ≥ 1.3.14**, zero native addons, zero `postinstall` scripts):
 
 ```sh
+npm install -g milestone-flow
 milestone-flow --version
 ```
+
+Or try the console without a global install (note: persistent `install` and `install-launcher` refuse ephemeral `npx` cache paths unless `--bin` is explicitly passed):
+
+```sh
+npx milestone-flow serve --open
+```
+
+To upgrade an existing npm installation cleanly (especially on Windows to avoid file locks and stale background instances):
+
+```sh
+milestone-flow stop
+npm install -g milestone-flow@latest
+milestone-flow restart
+```
+
+Alternatively, download a zero-runtime single-file release binary from GitHub Releases and place it at `~/.milestone-flow/bin/milestone-flow` (Windows: `%USERPROFILE%\.milestone-flow\bin\milestone-flow.exe`, `chmod +x` on macOS/Linux), or run directly from source using **Bun ≥ 1.3.14** or **Node.js ≥ 22.18** (Node 24 LTS recommended).
 
 ### 2. Dry-Run First, Then `--apply`
 
@@ -117,18 +134,24 @@ Manual mode guarantees:
 - **Frozen-snapshot check isolation**: `review --pass --apply` executes card and package checks against an ephemeral read-only snapshot materialized from in-memory frozen bytes (with pure in-memory POSIX symlink validation). On macOS, checks default to **Seatbelt** (`/usr/bin/sandbox-exec`, `network_policy: "none"`). On Linux (Docker/Podman), Windows (WSL2 Docker/Podman), or macOS when opted in, checks execute inside a hardened rootless (`65534:65534`) container configured via `plan.check_runtime.container_image` or `--check-image <repo>@sha256:...` (`--pull=never`, `--network=none`, `--read-only`, `.milestone-flow` tmpfs mask, `noexec` `/tmp`, container check timeout clamped to at most 300s). No unsandboxed fallback is ever used; unconfigured Linux/Windows runs fail closed with `check_isolation_unavailable`.
 - **Immutable mode & cross-store accounting**: Manual workspaces are tracked in a per-user occupancy store (`~/.milestone-flow/control-occupancy/occupancy.sqlite`), cannot be mixed with background-service workspaces, and reconcile dual-DB budget settlements durably via `manual_settlement_journal`. See [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md).
 
-### 5. Standalone Local Multi-Project Web UI Console (`serve`, `open`, `install-launcher`)
+### 5. Standalone Local Multi-Project Web UI Console (`serve`, `open`, `status`, `stop`, `restart`, `upgrade`, `install-launcher`)
 
-Start the zero-native, loopback-only Web UI console across macOS, Linux, or Windows (uses built-in `node:http` and built-in SQLite; no extra runtime dependencies):
+Start and manage the zero-native, loopback-only Web UI console across macOS, Linux, or Windows (uses built-in `node:http` and built-in SQLite; no extra runtime dependencies):
 
 ```sh
 # 1. Start the standalone console on loopback (default 127.0.0.1:55556; pass --open to launch immediately)
 milestone-flow serve --workspace /abs/path/to/repo --open
 
-# 2. Open the Web UI later with automatic zero-paste, zero-argv pairing
-milestone-flow open
+# 2. Open the Web UI later with automatic zero-paste, zero-argv pairing (--autostart starts the console if stopped)
+milestone-flow open --autostart
 
-# 3. Optional: install a desktop launcher (invokes `milestone-flow open`, expects `milestone-flow serve` to be running; pass `--app-dir` to customize target path; dry-run by default)
+# 3. Inspect version/drift, gracefully stop, restart after upgrading, or view channel-aware upgrade steps
+milestone-flow status
+milestone-flow stop
+milestone-flow restart --open
+milestone-flow upgrade
+
+# 4. Optional: install a one-click desktop launcher (runs `milestone-flow open --autostart`; pass `--app-dir` to customize target path; dry-run by default)
 milestone-flow install-launcher
 milestone-flow install-launcher --apply
 ```
@@ -174,7 +197,7 @@ milestone-flow uninstall --host claude-code --workspace /abs/path/to/repo --appl
 - **Windows hooks unsupported & WSL2 Docker prerequisite**: Hook installation exits with `hooks_unsupported_on_windows`; use `milestone-flow install --host mcp` and `milestone-flow doctor --host mcp --workspace <dir>` on Windows. Containerized manual review on Windows runs through the WSL2 Docker/Podman bridge (`--wsl-distro` optional) and requires your default WSL2 user to have access to the container daemon socket (for example, via the `docker` group); end-to-end Windows 11 + WSL2 Docker execution (both Node.js and compiled `windows-x64.exe`, recording `isolation_mode: "wsl2_docker"`) is live-verified.
 - **AGY workspace `hooks.json` location**: AGY reads `<workspace>/.agents/hooks.json` inside the workspace directory, where an unsandboxed model could theoretically edit it.
 - **Unsandboxed hosts**: Without container/sandbox isolation, a coding agent with shell access could still modify workspace files directly (which `mf_get_presentation` detects via anti-TOCTOU digest checks).
-- **Public package & single-file binary scope**: Both this public repository and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`, `serve`, `open`, `install-launcher`), standalone local multi-project Web UI console, three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, cross-OS multi-CLI reviewer dialects, progressive Design Architect templates, and container isolation primitives.
+- **Public package & single-file binary scope**: Both this public repository (including the npm package) and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`, `serve`, `open`, `status`, `stop`, `restart`, `upgrade`, `install-launcher`), standalone local multi-project Web UI console, three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, cross-OS multi-CLI reviewer dialects, progressive Design Architect templates, and container isolation primitives.
 - **Manual-mode check isolation platform coverage**: On macOS, `milestone-flow review --pass --apply` defaults to Seatbelt (`/usr/bin/sandbox-exec`, `network_policy: "none"`). On Linux (Docker/Podman) and Windows (WSL2 Docker/Podman), container check isolation requires an explicitly pinned `@sha256:` image (`plan.check_runtime.container_image` or `--check-image`, pre-pulled locally because `--pull=never` is enforced) and fails closed with `check_isolation_unavailable` when unconfigured. Both Linux Docker and physical Windows 11 + WSL2 Docker manual review flows are live-verified end-to-end.
 - **macOS unsigned beta builds**: Early beta binaries are not Apple Developer ID signed or notarized. Verify `SHA256SUMS` before running; build locally from source (`bun src/release/build.ts --out <dir> --targets host`) or clear quarantine only on the verified directory (`xattr -dr com.apple.quarantine <dir>`). Never disable SIP or global Gatekeeper.
 
@@ -186,6 +209,7 @@ milestone-flow uninstall --host claude-code --workspace /abs/path/to/repo --appl
 npm ci
 npm run typecheck
 npm run verify:export
+npm run build:npm
 npm run test:node
 npm test
 

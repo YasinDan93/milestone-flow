@@ -16,7 +16,9 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { artifactName, RELEASE_TARGETS, runOssBuild } from '../../src/release/build.ts';
+import { runBuildNpm } from '../../src/release/build-npm.ts';
 import { runOssExport } from '../../src/release/export.ts';
+import { extractReleaseNotesFromChangelog } from '../../src/release/extract-release-notes.ts';
 import { parsePrivateTerms, scanForLeaks } from '../../src/release/leak-scan.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -117,8 +119,8 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
     'linux-arm64',
     'windows-x64',
   ]);
-  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.3.0-darwin-arm64');
-  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.3.0-windows-x64.exe');
+  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.4.0-darwin-arm64');
+  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.4.0-windows-x64.exe');
   assert.deepEqual(runOssBuild(pkgRoot, 'relative/out', ['darwin-arm64']), { ok: false, reason: 'out_invalid' });
   assert.deepEqual(runOssBuild(pkgRoot, join(tmpdir(), 'mf-nonexistent-build-target-check'), ['bad-target']), {
     ok: false,
@@ -143,7 +145,7 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
   }
   assert.ok(changelog.includes('0.1.0'));
 
-  for (const name of ['export.ts', 'leak-scan.ts', 'build.ts']) {
+  for (const name of ['export.ts', 'leak-scan.ts', 'build.ts', 'build-npm.ts', 'extract-release-notes.ts']) {
     const src = readFileSync(join(pkgRoot, 'src', 'release', name), 'utf8');
     assert.equal(src.includes('RegExp('), false, `RegExp( forbidden in src/release/${name}`);
   }
@@ -319,6 +321,7 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
 
     const exportedChangelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
     assert.ok(
+      exportedChangelog.includes('## [0.4.0]') &&
       exportedChangelog.includes('## [0.3.0]') &&
       exportedChangelog.includes('## [0.2.0]') &&
       exportedChangelog.includes('0.1.0') &&
@@ -349,6 +352,67 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
       assert.equal(doc.includes('尚未在 Windows 實體主機驗證'), false, `${readme} must not keep stale Windows verification contradiction`);
       assert.equal(doc.includes('仍待實機確認'), false, `${readme} must reflect completed Windows 11 WSL2 live verification`);
       assert.ok(doc.includes('300s') || doc.includes('300 秒'), `${readme} should document the 300s container check timeout clamp`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('OSS-REL-08: npm package metadata, zero postinstall, ESM build:npm emit, and automatic CHANGELOG release notes extraction', () => {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'mf-oss-npm-')));
+  try {
+    const exportDir = join(tmp, 'exported');
+    const res = runOssExport(pkgRoot, exportDir);
+    assert.equal(res.ok, true);
+    assert.equal(res.files.includes('bin/milestone-flow.mjs'), true);
+    assert.equal(res.files.includes('tsconfig.npm.json'), true);
+
+    const pkgJson = JSON.parse(readFileSync(join(exportDir, 'package.json'), 'utf8'));
+    assert.equal(pkgJson.name, 'milestone-flow');
+    assert.equal(pkgJson.version, '0.4.0');
+    assert.deepEqual(pkgJson.bin, { 'milestone-flow': 'bin/milestone-flow.mjs' });
+    assert.ok(Array.isArray(pkgJson.files) && pkgJson.files.includes('bin/') && pkgJson.files.includes('dist/'));
+    assert.equal(pkgJson.scripts.postinstall, undefined, 'npm package must have zero postinstall scripts');
+    assert.equal(pkgJson.scripts['build:npm'], 'node src/release/build-npm.ts');
+    assert.equal(pkgJson.scripts.prepack, 'node src/release/build-npm.ts');
+
+    const binWrapper = readFileSync(join(exportDir, 'bin', 'milestone-flow.mjs'), 'utf8');
+    assert.ok(binWrapper.startsWith('#!/usr/bin/env node\n'));
+    assert.ok(binWrapper.includes('../dist/cli/main.js'));
+
+    // Release notes extractor pulls exact English section from CHANGELOG.md
+    const changelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
+    const notes040 = extractReleaseNotesFromChangelog(changelog, 'v0.4.0', 'YasinDan93/milestone-flow');
+    assert.equal(notes040.ok, true);
+    if (notes040.ok) {
+      assert.equal(notes040.version, '0.4.0');
+      assert.equal(notes040.previousVersion, '0.3.0');
+      assert.ok(notes040.body.includes('## Milestone Flow v0.4.0'));
+      assert.ok(notes040.body.includes('npm install -g milestone-flow'));
+      assert.ok(notes040.body.includes('milestone-flow-0.4.0-darwin-arm64'));
+      assert.ok(notes040.body.includes('compare/v0.3.0...v0.4.0'));
+    }
+    const missing = extractReleaseNotesFromChangelog(changelog, 'v9.9.9');
+    assert.equal(missing.ok, false);
+
+    // Symlink local node_modules into exported dir and verify runBuildNpm emits runnable pure ESM JS
+    const localNm = join(pkgRoot, 'node_modules');
+    if (existsSync(localNm)) {
+      symlinkSync(localNm, join(exportDir, 'node_modules'));
+      const buildRes = runBuildNpm(exportDir);
+      assert.equal(buildRes.ok, true, JSON.stringify(buildRes));
+      if (buildRes.ok) {
+        assert.ok(buildRes.jsFiles > 50);
+        assert.ok(buildRes.sqlFiles > 0);
+        const mainJs = readFileSync(join(exportDir, 'dist', 'cli', 'main.js'), 'utf8');
+        assert.equal(mainJs.includes('.ts"'), false, 'emitted JS must rewrite relative .ts imports to .js');
+        const runVer = spawnSync(process.execPath, [join(exportDir, 'bin', 'milestone-flow.mjs'), '--version'], {
+          encoding: 'utf8',
+          timeout: 10000,
+        });
+        assert.equal(runVer.status, 0, runVer.stderr);
+        assert.equal(runVer.stdout.trim().split('\n')[0], 'milestone-flow 0.4.0');
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

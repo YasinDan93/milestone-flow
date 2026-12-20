@@ -56,6 +56,16 @@ jobs:
       - name: Bun tests
         run: npm test
 
+      - name: Verify npm package build and release notes extraction
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build:npm
+          npm pack --dry-run
+          node src/release/extract-release-notes.ts --tag "${GITHUB_REF_NAME}" --changelog CHANGELOG.md --repo "${GITHUB_REPOSITORY}" --out "${RUNNER_TEMP}/RELEASE_NOTES_CHECK.md"
+          head -n 20 "${RUNNER_TEMP}/RELEASE_NOTES_CHECK.md"
+          rm -rf dist "${RUNNER_TEMP}/RELEASE_NOTES_CHECK.md"
+
   build:
     name: Build (${{ matrix.artifact }})
     needs: verify
@@ -147,6 +157,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Extract English Release Notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          node src/release/extract-release-notes.ts \
+            --tag "${GITHUB_REF_NAME}" \
+            --changelog CHANGELOG.md \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out "${RUNNER_TEMP}/RELEASE_NOTES.md"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -185,7 +213,7 @@ jobs:
               milestone-flow-* SHA256SUMS \
               --repo "${GITHUB_REPOSITORY}" \
               --title "${GITHUB_REF_NAME}" \
-              --generate-notes \
+              --notes-file "${RUNNER_TEMP}/RELEASE_NOTES.md" \
               --draft \
               ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"}
           else

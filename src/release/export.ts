@@ -46,6 +46,8 @@ const OSS_ROOT_OVERRIDES: readonly string[] = Object.freeze([
   "package-lock.json",
   "THIRD-PARTY-LICENSES.md",
   "tsconfig.json",
+  "tsconfig.npm.json",
+  "bin/milestone-flow.mjs",
   ".gitignore",
   ".gitattributes",
   ".github/workflows/ci.yml",

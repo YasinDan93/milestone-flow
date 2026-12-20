@@ -14,15 +14,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { terminateWindowsProcessTree } from '../../src/adapters/codex/codex-worker-parsing.ts';
 import { createCliReviewerAdapter, wrapWindowsBatchCommand } from '../../src/adapters/reviewers/cli-reviewer-adapter.ts';
 import { isAbsoluteCrossOsPath } from '../../src/adapters/reviewers/codex-reviewer-sandbox.ts';
 import { drainDetachedProbeProcessGroup, verifyLocalProcessTreeSupervision } from '../../src/adapters/shared/cli-qualification-core.ts';
-import { inspectProcessBirth } from '../../src/application/process-identity.ts';
+import {
+  inspectProcessBirth,
+  isPersistedOwnerPotentiallyAlive,
+  matchesPersistedProcessIdentity,
+} from '../../src/application/process-identity.ts';
 import { composeIndependentReviewPrompt, verifyCandidate } from '../../src/application/verification.ts';
+import { buildUpgradeGuide, detectCliRuntimeInfo } from '../../src/cli/install-channel.ts';
+import { runInstallMcpCommand } from '../../src/cli/install.ts';
 import { runMilestoneFlowCli, runMilestoneFlowCliAsync } from '../../src/cli/main.ts';
 import { runServeCliProcess } from '../../src/cli/serve.ts';
 import { MILESTONE_FLOW_CLI_VERSION } from '../../src/cli/version.ts';
@@ -33,9 +39,13 @@ import { createStandaloneHttpApp } from '../../src/server/http-compat.ts';
 import {
   createStandaloneConsoleServer,
   defaultStandaloneDataDir,
+  getStandaloneConsoleStatus,
   installStandaloneDesktopLauncher,
   launchBrowserPairingUrlZeroArgv,
   openStandaloneConsole,
+  restartStandaloneConsole,
+  spawnDetachedStandaloneServe,
+  stopStandaloneConsole,
 } from '../../src/server/standalone-console.ts';
 import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
 
@@ -1801,6 +1811,907 @@ test('CONS-15: compiled single-file binary ignores hostile bunfig.toml/.env for 
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CONS-16: npm channel detection, ephemeral _npx refusal, launcher autostart/cmd hardening, authenticated stop/restart, version drift, and Web UI version badge', async () => {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'mf-standalone-v040-')));
+  const dataDir = join(tmp, 'standalone-data');
+  const ws = join(tmp, 'proj-a');
+  mkdirSync(ws, { recursive: true });
+  const env = { ...process.env, HOME: tmp, USERPROFILE: tmp, MILESTONE_FLOW_HOME: join(tmp, 'mf-home') };
+  const mainEntry = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+  const testSpawnSpec = { command: process.execPath, prefixArgs: [mainEntry] };
+  let bgPidToClean = null;
+  let impostorServer = null;
+
+  try {
+    // 1. Install-channel detection across binary, npm (POSIX & Windows), ephemeral _npx, and source
+    const binInfo = detectCliRuntimeInfo({ execPath: '/usr/local/bin/milestone-flow', compiledBinary: true });
+    assert.equal(binInfo.channel, 'binary');
+    assert.equal(binInfo.stable_cli_bin, '/usr/local/bin/milestone-flow');
+
+    const npmPosix = detectCliRuntimeInfo({
+      execPath: '/opt/homebrew/bin/node',
+      argv1: '/opt/homebrew/lib/node_modules/milestone-flow/bin/milestone-flow.mjs',
+      platform: 'darwin',
+      compiledBinary: false,
+      existsFn: (p) => p === '/opt/homebrew/bin/milestone-flow',
+    });
+    assert.equal(npmPosix.channel, 'npm');
+    assert.equal(npmPosix.stable_cli_bin, '/opt/homebrew/bin/milestone-flow');
+    assert.equal(npmPosix.is_ephemeral_npx, false);
+
+    const npmWin = detectCliRuntimeInfo({
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      argv1: 'C:\\Users\\Alice\\AppData\\Roaming\\npm\\node_modules\\milestone-flow\\bin\\milestone-flow.mjs',
+      platform: 'win32',
+      compiledBinary: false,
+      existsFn: (p) => p.replaceAll('/', '\\').endsWith('\\AppData\\Roaming\\npm\\milestone-flow.cmd'),
+    });
+    assert.equal(npmWin.channel, 'npm');
+    assert.ok(npmWin.stable_cli_bin && npmWin.stable_cli_bin.endsWith('milestone-flow.cmd'));
+
+    const npxInfo = detectCliRuntimeInfo({
+      execPath: '/opt/homebrew/bin/node',
+      argv1: '/var/cache/npm/_npx/deadbeef/node_modules/milestone-flow/bin/milestone-flow.mjs',
+      platform: 'linux',
+      compiledBinary: false,
+    });
+    assert.equal(npxInfo.channel, 'npx');
+    assert.equal(npxInfo.is_ephemeral_npx, true);
+    assert.equal(npxInfo.stable_cli_bin, null);
+
+    // 2. Ephemeral _npx refused by install --host mcp and installStandaloneDesktopLauncher unless --bin is explicit
+    const npxInstall = runInstallMcpCommand({
+      workspace: ws,
+      principal: 'owner:test',
+      apply: false,
+      env,
+      forbiddenRoots: [join(tmp, 'forbidden')],
+      runtimeInfo: npxInfo,
+    });
+    assert.equal(npxInstall.exitCode, 2);
+    assert.equal(JSON.parse(npxInstall.stdout).error, 'ephemeral_npx_bin');
+
+    assert.throws(
+      () =>
+        installStandaloneDesktopLauncher({
+          appDir: join(tmp, 'Npx.app'),
+          apply: false,
+          platform: 'darwin',
+          env,
+          runtimeInfo: npxInfo,
+        }),
+      /ephemeral npx/i,
+    );
+
+    // 3. Desktop launchers invoke `open --autostart`; macOS exports PATH; Windows .cmd uses DisableDelayedExpansion + `call ` for .cmd npm shims
+    const macApp = installStandaloneDesktopLauncher({
+      appDir: join(tmp, 'AutoStart.app'),
+      binPath: '/opt/homebrew/bin/milestone-flow',
+      dataDir,
+      apply: true,
+      platform: 'darwin',
+      env,
+    });
+    const macLauncher = readFileSync(macApp.executable_path, 'utf8');
+    assert.ok(macLauncher.includes('export PATH='));
+    assert.ok(macLauncher.includes('open --autostart'));
+
+    const winNpmLauncher = installStandaloneDesktopLauncher({
+      appDir: join(tmp, 'WinNpmApp'),
+      binPath: join(tmp, 'npm', 'milestone-flow.cmd'),
+      dataDir,
+      apply: true,
+      platform: 'win32',
+      env,
+    });
+    const winCmd = readFileSync(winNpmLauncher.executable_path, 'utf8');
+    assert.ok(winCmd.includes('setlocal DisableDelayedExpansion'));
+    assert.ok(winCmd.includes('set "MF_BIN='));
+    assert.ok(winCmd.includes('call "%%MF_BIN%%" open --autostart'));
+
+    // 4. Upgrade guide outputs channel-appropriate steps
+    const npmGuide = buildUpgradeGuide(npmPosix, 'darwin');
+    assert.ok(npmGuide.commands.includes('milestone-flow stop'));
+    assert.ok(npmGuide.commands.includes('npm install -g milestone-flow@latest'));
+    assert.ok(npmGuide.commands.includes('milestone-flow restart'));
+
+    // 5. In-process status, Web UI version badge, version drift, authenticated HMAC stop, and impostor rejection (sandbox-safe via app.inject)
+    const stoppedStatus = await getStandaloneConsoleStatus({ dataDir, env });
+    assert.equal(stoppedStatus.running, false);
+
+    let inProcRunning = true;
+    const inProcServer = createStandaloneConsoleServer({
+      dataDir,
+      port: 0,
+      workspaces: [ws],
+      startRunner: false,
+      probeAdaptersOnStart: false,
+      env,
+      runtimeInfo: npmPosix,
+      onShutdownRequested: () => {
+        inProcRunning = false;
+        void inProcServer.stop();
+      },
+    });
+    const inProcStarted = await inProcServer.start();
+    const injectFetch = async (url, init = {}) => {
+      if (!inProcRunning) {
+        throw new Error('ECONNREFUSED');
+      }
+      const parsed = new URL(String(url));
+      const res = await inProcServer.app.inject({
+        method: init.method ?? 'GET',
+        url: `${parsed.pathname}${parsed.search}`,
+        headers: { host: parsed.host, ...(init.headers ?? {}) },
+        payload: typeof init.body === 'string' && init.body.length > 0 ? init.body : undefined,
+      });
+      return {
+        status: res.statusCode,
+        async json() { return JSON.parse(res.body); },
+        async text() { return res.body; },
+      };
+    };
+
+    const liveStatus = await getStandaloneConsoleStatus({ dataDir, env, fetchFn: injectFetch });
+    assert.equal(liveStatus.running, true);
+    assert.equal(liveStatus.running_version, MILESTONE_FLOW_CLI_VERSION);
+    assert.equal(liveStatus.running_install_channel, 'npm');
+    assert.equal(liveStatus.version_mismatch, false);
+
+    // Web UI exposes non-sensitive app_version & install_channel badge
+    const uiRoot = await inProcServer.app.inject({ method: 'GET', url: '/' });
+    assert.equal(uiRoot.statusCode, 200);
+    assert.ok(uiRoot.body.includes(`"app_version":"${MILESTONE_FLOW_CLI_VERSION}"`));
+    assert.ok(uiRoot.body.includes('"install_channel":"npm"'));
+    const uiJs = await inProcServer.app.inject({ method: 'GET', url: '/assets/app.js' });
+    assert.equal(uiJs.statusCode, 200);
+    assert.ok(uiJs.body.includes('data-mf-version="1"'));
+
+    // Simulated version drift detection (installed CLI 0.4.0 vs older 0.3.0 running response)
+    const driftStatus = await getStandaloneConsoleStatus({
+      dataDir,
+      env,
+      fetchFn: async () => ({
+        status: 200,
+        async json() {
+          return {
+            application: 'milestone-flow',
+            version: '0.3.0',
+            install_channel: 'npm',
+            instance_id: inProcStarted.instance_id,
+          };
+        },
+        async text() { return ''; },
+      }),
+    });
+    assert.equal(driftStatus.running, true);
+    assert.equal(driftStatus.running_version, '0.3.0');
+    assert.equal(driftStatus.version_mismatch, true);
+    assert.ok(driftStatus.hint && driftStatus.hint.includes('milestone-flow restart'));
+
+    // Authenticated stop proves HMAC first, calls /api/v1/host/shutdown, and removes state + lock
+    const statePath = join(dataDir, 'console-state.json');
+    const stopRes = await stopStandaloneConsole({ dataDir, env, fetchFn: injectFetch });
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.stopped, true);
+    assert.equal(stopRes.already_stopped, false);
+    assert.equal(existsSync(statePath), false);
+    assert.equal(existsSync(join(dataDir, 'console.lock')), false);
+
+    // Idempotent second stop reports already_stopped
+    const stopAgain = await stopStandaloneConsole({ dataDir, env, fetchFn: injectFetch });
+    assert.equal(stopAgain.ok, true);
+    assert.equal(stopAgain.already_stopped, true);
+
+    // Impostor loopback server MUST NOT receive any Bearer credential during stop
+    const impostorAuthHeaders = [];
+    const impostorStopFetch = async (url, init = {}) => {
+      if (init.headers && (init.headers.authorization || init.headers.Authorization)) {
+        impostorAuthHeaders.push(init.headers.authorization ?? init.headers.Authorization);
+      }
+      if (String(url).endsWith('/api/v1/health')) {
+        return {
+          status: 200,
+          async json() { return { application: 'milestone-flow', version: '0.3.0', instance_id: 'fake-inst' }; },
+          async text() { return '{}'; },
+        };
+      }
+      return {
+        status: 200,
+        async json() { return { ok: true, instance_id: 'fake-inst', proof: '0'.repeat(64) }; },
+        async text() { return '{}'; },
+      };
+    };
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        instance_id: 'fake-inst',
+        pid: process.pid,
+        endpoint: 'http://127.0.0.1:59999',
+        data_dir: dataDir,
+        started_at: new Date().toISOString(),
+      }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => stopStandaloneConsole({ dataDir, env, fetchFn: impostorStopFetch }),
+      /SERVER_IDENTITY_MISMATCH|server identity verification/i,
+    );
+    assert.deepEqual(impostorAuthHeaders, [], 'Impostor server MUST NEVER receive Bearer credentials on stop');
+    rmSync(statePath, { force: true });
+
+    // 6. Real cross-process detached autostart + legacy v0.3.0 state restart + live TCP stop (runs whenever loopback TCP connect is permitted)
+    let loopbackTcpAllowed = false;
+    const probeSrv = createRawHttpServer((_req, res) => { res.writeHead(200); res.end('ok'); });
+    try {
+      await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+      const pPort = probeSrv.address().port;
+      const pRes = await fetch(`http://127.0.0.1:${pPort}/`);
+      loopbackTcpAllowed = pRes.status === 200;
+    } catch {
+      loopbackTcpAllowed = false;
+    } finally {
+      await new Promise((r) => probeSrv.close(() => r()));
+    }
+
+    if (loopbackTcpAllowed) {
+      const liveDir = join(tmp, 'live-detached');
+      const autoOpen = await openStandaloneConsole({
+        dataDir: liveDir,
+        noOpen: true,
+        autostart: true,
+        autostartPort: 0,
+        spawnSpec: testSpawnSpec,
+        env,
+      });
+      assert.equal(autoOpen.ok, true);
+      assert.equal(autoOpen.auto_started, true);
+      assert.equal(autoOpen.running_version, MILESTONE_FLOW_CLI_VERSION);
+
+      const liveSt = await getStandaloneConsoleStatus({ dataDir: liveDir, env });
+      assert.equal(liveSt.running, true);
+      bgPidToClean = liveSt.pid;
+
+      // Strip cli_version/install_channel to simulate a running v0.3.0 state file before restart
+      const liveStatePath = join(liveDir, 'console-state.json');
+      const liveState = JSON.parse(readFileSync(liveStatePath, 'utf8'));
+      delete liveState.cli_version;
+      delete liveState.install_channel;
+      writeFileSync(liveStatePath, JSON.stringify(liveState, null, 2) + '\n', { mode: 0o600 });
+
+      const restarted = await restartStandaloneConsole({
+        dataDir: liveDir,
+        port: 0,
+        workspaces: [ws],
+        open: true,
+        noOpen: true,
+        spawnSpec: testSpawnSpec,
+        env,
+      });
+      assert.equal(restarted.ok, true);
+      assert.equal(restarted.restarted, true);
+      assert.notEqual(restarted.instance_id, liveSt.instance_id);
+      assert.equal(restarted.version, MILESTONE_FLOW_CLI_VERSION);
+      bgPidToClean = restarted.pid;
+
+      const stoppedLive = await stopStandaloneConsole({ dataDir: liveDir, env });
+      assert.equal(stoppedLive.ok, true);
+      assert.equal(stoppedLive.stopped, true);
+      assert.equal(existsSync(liveStatePath), false);
+      assert.equal(existsSync(join(liveDir, 'console.lock')), false);
+      bgPidToClean = null;
+    }
+
+    // 7. CLI upgrade & status subcommands work cleanly through runMilestoneFlowCliAsync
+    const upgCli = await runMilestoneFlowCliAsync({ argv: ['upgrade', '--data-dir', join(tmp, 'empty-dir')], env });
+    assert.equal(upgCli.exitCode, 0, upgCli.stderr);
+    const upgDoc = JSON.parse(upgCli.stdout);
+    assert.equal(upgDoc.cli_version, MILESTONE_FLOW_CLI_VERSION);
+    assert.equal(upgDoc.console_running, false);
+  } finally {
+    if (impostorServer) {
+      await new Promise((r) => impostorServer.close(() => r()));
+    }
+    if (bgPidToClean) {
+      try { await stopStandaloneConsole({ dataDir, env, timeoutMs: 3000 }); } catch { /* ignore */ }
+      try { process.kill(bgPidToClean, 'SIGTERM'); } catch { /* ignore */ }
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+async function cleanupTrackedTestPids(tracked) {
+  const byPid = new Map();
+  for (const item of tracked) {
+    if (!item || !Number.isSafeInteger(item.pid) || item.pid <= 1 || item.pid === process.pid) continue;
+    if (!byPid.has(item.pid) || (!byPid.get(item.pid)?.birth && item.birth)) {
+      byPid.set(item.pid, item);
+    }
+  }
+  const verifySameLive = (item) => {
+    try {
+      process.kill(item.pid, 0);
+    } catch (err) {
+      if (err && err.code === 'ESRCH') return false;
+    }
+    if (process.platform === 'win32') return true;
+    if (!item.birth) return false;
+    const live = inspectProcessBirth(item.pid);
+    return Boolean(live.identity && matchesPersistedProcessIdentity(live.identity, item.birth));
+  };
+  const signaled = [];
+  for (const item of byPid.values()) {
+    if (verifySameLive(item)) {
+      try { process.kill(item.pid, 'SIGTERM'); } catch { /* ignore */ }
+      signaled.push(item);
+    }
+  }
+  if (signaled.length > 0) {
+    await new Promise((r) => setTimeout(r, 250));
+    for (const item of signaled) {
+      if (verifySameLive(item)) {
+        try { process.kill(item.pid, 'SIGKILL'); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+function trackTestPid(tracked, pid, knownBirth = null) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  const birth = knownBirth ?? (process.platform !== 'win32' ? inspectProcessBirth(pid).identity : null);
+  tracked.push({ pid, birth });
+}
+
+test('CONS-17: R2 hardening — legacy v0.3.0 404 stop/restart + port preservation, PID-reuse lock recovery, SIGTERM-ignoring startup cleanup, concurrent autostart, yarn dlx, and Windows %TEMP% verbatim launcher', async () => {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'mf-standalone-r2-')));
+  const env = { ...process.env, HOME: tmp, USERPROFILE: tmp, MILESTONE_FLOW_HOME: join(tmp, 'mf-home') };
+  const mainEntry = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+  const testSpawnSpec = { command: process.execPath, prefixArgs: [mainEntry] };
+  const cleanupPids = [];
+  const cleanupDirs = [];
+  let blockerServer = null;
+
+  try {
+    // 1. yarn dlx ephemeral paths are detected and refused by install --host mcp
+    for (const yarnPath of [
+      '/tmp/xfs-abc123/dlx-9999/node_modules/milestone-flow/bin/milestone-flow.mjs',
+      '/var/cache/.yarn/berry/cache/milestone-flow/bin/milestone-flow.mjs',
+      '/tmp/yarn/dlx/1234/node_modules/milestone-flow/bin/milestone-flow.mjs',
+    ]) {
+      const yInfo = detectCliRuntimeInfo({
+        execPath: '/usr/local/bin/node',
+        argv1: yarnPath,
+        platform: 'linux',
+        compiledBinary: false,
+      });
+      assert.equal(yInfo.channel, 'npx', yarnPath);
+      assert.equal(yInfo.is_ephemeral_npx, true, yarnPath);
+    }
+
+    // 2. Windows .cmd launcher preserves literal %TEMP%, ^, &, ! byte-for-byte without call double-expansion, and rejects quotes
+    const trickyBin = join(tmp, 'a%TEMP%&b^c!d', 'milestone-flow.cmd');
+    const trickyData = join(tmp, 'dir%TEMP%&x^y!z');
+    const winTricky = installStandaloneDesktopLauncher({
+      appDir: join(tmp, 'WinTricky'),
+      binPath: trickyBin,
+      dataDir: trickyData,
+      apply: true,
+      platform: 'win32',
+      env,
+    });
+    const cmdText = readFileSync(winTricky.executable_path, 'utf8');
+    assert.ok(cmdText.includes('setlocal DisableDelayedExpansion'));
+    assert.ok(cmdText.includes(`set "MF_BIN=${trickyBin.replaceAll('%', '%%')}"`));
+    assert.ok(cmdText.includes(`set "MF_DATA=${trickyData.replaceAll('%', '%%')}"`));
+    assert.ok(cmdText.includes('call "%%MF_BIN%%" open --autostart --data-dir "%%MF_DATA%%"'));
+    // Simulate exact cmd.exe batch parsing (pass 1 on set lines -> %% becomes %; pass 1 on call -> %%VAR%% becomes %VAR%; pass 2 inside call -> single %VAR% lookup, no recursive expansion)
+    const simEnv = { TEMP: 'C:\\SHOULD_NOT_EXPAND' };
+    for (const line of cmdText.split('\r\n')) {
+      if (line.startsWith('set "') && line.endsWith('"')) {
+        const inner = line.slice(5, -1).replaceAll('%%', '%');
+        const eq = inner.indexOf('=');
+        simEnv[inner.slice(0, eq)] = inner.slice(eq + 1);
+      }
+    }
+    assert.equal(simEnv.MF_BIN, trickyBin);
+    assert.equal(simEnv.MF_DATA, trickyData);
+    if (process.platform === 'win32') {
+      mkdirSync(dirname(trickyBin), { recursive: true });
+      const dumpJs = join(tmp, 'dump-argv.mjs');
+      const dumpOut = join(tmp, 'dump-argv.json');
+      writeFileSync(dumpJs, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(dumpOut)}, JSON.stringify(process.argv.slice(2)));\n`);
+      writeFileSync(trickyBin, `@echo off\r\n"${process.execPath}" "${dumpJs}" %*\r\n`);
+      const comspec = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
+      const winRun = spawnSync(comspec, ['/d', '/c', winTricky.executable_path], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 8000,
+        env: { ...env, TEMP: 'C:\\SHOULD_NOT_EXPAND' },
+      });
+      assert.equal(winRun.status, 0, winRun.stderr || winRun.stdout);
+      const gotArgv = JSON.parse(readFileSync(dumpOut, 'utf8'));
+      assert.deepStrictEqual(gotArgv, ['open', '--autostart', '--data-dir', trickyData]);
+    }
+    assert.throws(
+      () =>
+        installStandaloneDesktopLauncher({
+          appDir: join(tmp, 'WinQuote'),
+          binPath: join(tmp, 'bad"quote', 'milestone-flow.exe'),
+          apply: false,
+          platform: 'win32',
+          env,
+        }),
+      /double-quote/i,
+    );
+
+    // 3. Startup timeout cleans up even a SIGTERM-ignoring child with zero lingering process
+    const hangDir = join(tmp, 'hang-start');
+    mkdirSync(hangDir, { recursive: true });
+    const pidFile = join(tmp, 'hang-child.pid');
+    const hangScript = join(tmp, 'hang-child.mjs');
+    writeFileSync(
+      hangScript,
+      `import { writeFileSync } from 'node:fs';
+process.on('SIGTERM', () => {});
+setTimeout(() => process.exit(0), 15000);
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    await assert.rejects(
+      () =>
+        spawnDetachedStandaloneServe({
+          dataDir: hangDir,
+          timeoutMs: 1000,
+          spawnSpec: { command: process.execPath, prefixArgs: [hangScript] },
+          env,
+        }),
+      (err) => Boolean(err && err.reason_code === 'CONSOLE_START_TIMEOUT'),
+    );
+    await new Promise((r) => setTimeout(r, 350));
+    if (existsSync(pidFile)) {
+      const hungPid = Number(readFileSync(pidFile, 'utf8').trim());
+      assert.ok(Number.isSafeInteger(hungPid) && hungPid > 1);
+      let stillAlive = false;
+      try {
+        process.kill(hungPid, 0);
+        stillAlive = true;
+      } catch (err) {
+        stillAlive = err && err.code !== 'ESRCH';
+      }
+      assert.equal(stillAlive, false, `SIGTERM-ignoring startup child PID ${hungPid} MUST be terminated on timeout`);
+    }
+
+    // 4. PID-reuse crash recovery via birth_identity mismatch (works offline in sandbox too)
+    if (process.platform !== 'win32') {
+      const reuseDir = join(tmp, 'pid-reuse-birth');
+      mkdirSync(reuseDir, { recursive: true });
+      const selfBirth = inspectProcessBirth(process.pid).identity;
+      assert.ok(selfBirth);
+      const staleBirth = {
+        ...selfBirth,
+        start_sec: String(Math.max(1, Number(selfBirth.start_sec) - 7200)),
+        ...(typeof selfBirth.start_ticks === 'string' && /^[0-9]+$/.test(selfBirth.start_ticks)
+          ? { start_ticks: (BigInt(selfBirth.start_ticks) + 1n).toString() }
+          : {}),
+      };
+      // Write lock & state owned by CURRENT live process.pid, but with stale birth_identity (simulating OS PID reuse!)
+      writeFileSync(
+        join(reuseDir, 'console.lock'),
+        JSON.stringify({ version: 1, pid: process.pid, instance_id: 'crashed-inst', created_at: new Date().toISOString(), birth_identity: staleBirth }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(reuseDir, 'console-state.json'),
+        JSON.stringify({ version: 1, instance_id: 'crashed-inst', pid: process.pid, endpoint: 'http://127.0.0.1:1', data_dir: reuseDir, started_at: new Date().toISOString(), birth_identity: staleBirth }),
+        { mode: 0o600 },
+      );
+      const staleStop = await stopStandaloneConsole({
+        dataDir: reuseDir,
+        env,
+        fetchFn: async () => { const e = new Error('connect ECONNREFUSED'); e.code = 'ECONNREFUSED'; throw e; },
+      });
+      assert.equal(staleStop.ok, true);
+      assert.equal(staleStop.already_stopped, true);
+      assert.equal(staleStop.stale_cleaned, true);
+      assert.equal(existsSync(join(reuseDir, 'console.lock')), false);
+      assert.equal(existsSync(join(reuseDir, 'console-state.json')), false);
+
+      // Even if lock was NOT cleaned first, createStandaloneConsoleServer().start() reclaims PID-reused lock cleanly!
+      writeFileSync(
+        join(reuseDir, 'console.lock'),
+        JSON.stringify({ version: 1, pid: process.pid, instance_id: 'crashed-inst-2', created_at: new Date().toISOString(), birth_identity: staleBirth }),
+        { mode: 0o600 },
+      );
+      const srvAfterReuse = createStandaloneConsoleServer({
+        dataDir: reuseDir,
+        port: 0,
+        startRunner: false,
+        probeAdaptersOnStart: false,
+        env,
+      });
+      const startedAfterReuse = await srvAfterReuse.start();
+      assert.ok(startedAfterReuse.endpoint);
+      await srvAfterReuse.stop();
+    }
+
+    // 5. Real loopback TCP cross-version v0.3.0 stop/restart + exact port preservation + occupied port pre-check + concurrent autostart
+    let loopbackTcpAllowed = false;
+    const probeSrv = createRawHttpServer((_req, res) => { res.writeHead(200); res.end('ok'); });
+    try {
+      await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+      const pPort = probeSrv.address().port;
+      const pRes = await fetch(`http://127.0.0.1:${pPort}/`);
+      loopbackTcpAllowed = pRes.status === 200;
+    } catch {
+      loopbackTcpAllowed = false;
+    } finally {
+      await new Promise((r) => probeSrv.close(() => r()));
+    }
+
+    if (loopbackTcpAllowed && process.platform !== 'win32') {
+      // 5a. Real legacy v0.3.0-protocol child server (HMAC server-proof YES, /api/v1/host/shutdown -> HTTP 404, SIGTERM -> clean exit)
+      const legacyDir = join(tmp, 'legacy-030');
+      mkdirSync(legacyDir, { recursive: true });
+      cleanupDirs.push(legacyDir);
+      const legacyScript = join(tmp, 'legacy-030-server.mjs');
+      writeFileSync(
+        legacyScript,
+        `import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { writeFileSync, unlinkSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
+
+const dataDir = process.argv[2];
+const instanceId = randomUUID();
+const ctrlToken = ['mf', 'ctrl'].join('-') + '-' + randomBytes(24).toString('hex');
+const keyId = createHash('sha256').update(ctrlToken).digest('hex').slice(0, 16);
+writeFileSync(join(dataDir, 'console-auth.json'), JSON.stringify({
+  version: 1,
+  created_at: new Date().toISOString(),
+  userInstallations: {
+    [ctrlToken]: { actor_kind: 'control', principal: 'owner:legacy', scopes: ['project.register'] },
+  },
+}), { mode: 0o600 });
+writeFileSync(join(dataDir, 'console.lock'), JSON.stringify({
+  version: 1, pid: process.pid, instance_id: instanceId, created_at: new Date().toISOString(),
+}), { mode: 0o600 });
+
+const server = createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    if (req.method === 'GET' && req.url === '/api/v1/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ application: 'milestone-flow', protocol_version: '1.0', mode: 'standalone', version: '0.3.0', instance_id: instanceId }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/v1/host/server-proof') {
+      const parsed = JSON.parse(bodyText || '{}');
+      if (parsed.key_id !== keyId) { res.writeHead(403); res.end('{}'); return; }
+      const origin = 'http://127.0.0.1:' + server.address().port;
+      const proof = createHmac('sha256', ctrlToken).update('milestone-flow:standalone-server-proof:v1:' + instanceId + ':' + origin + ':' + parsed.challenge, 'utf8').digest('hex');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, instance_id: instanceId, proof }));
+      return;
+    }
+    // Legacy v0.3.0 does NOT have POST /api/v1/host/shutdown -> 404!
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not Found' }));
+  });
+});
+
+function listenNonDefault() {
+  server.listen(0, '127.0.0.1', () => {
+    if (server.address().port === 55556) {
+      server.close(() => listenNonDefault());
+      return;
+    }
+    const endpoint = 'http://127.0.0.1:' + server.address().port;
+    writeFileSync(join(dataDir, 'console-state.json'), JSON.stringify({
+      version: 1, instance_id: instanceId, pid: process.pid, endpoint, data_dir: dataDir, started_at: new Date().toISOString(),
+    }), { mode: 0o600 });
+    process.stdout.write(endpoint + '\\n');
+  });
+}
+listenNonDefault();
+
+process.on('SIGTERM', () => {
+  server.close(() => {
+    try { unlinkSync(join(dataDir, 'console-state.json')); } catch {}
+    try { unlinkSync(join(dataDir, 'console.lock')); } catch {}
+    process.exit(0);
+  });
+});
+`,
+      );
+      const legacyChild = spawn(process.execPath, [legacyScript, legacyDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      trackTestPid(cleanupPids, legacyChild.pid);
+      const legacyEndpoint = await new Promise((resolveEp, rejectEp) => {
+        let out = '';
+        const t = setTimeout(() => rejectEp(new Error('legacy 0.3.0 server timeout')), 5000);
+        legacyChild.stdout.on('data', (c) => {
+          out += c.toString('utf8');
+          if (out.includes('\n')) {
+            clearTimeout(t);
+            resolveEp(out.trim());
+          }
+        });
+      });
+      const legacyPort = Number(new URL(legacyEndpoint).port);
+      assert.ok(legacyPort > 0 && legacyPort !== 55556);
+
+      // status detects v0.3.0 drift
+      const st030 = await getStandaloneConsoleStatus({ dataDir: legacyDir, env });
+      assert.equal(st030.running, true);
+      assert.equal(st030.running_version, '0.3.0');
+      assert.equal(st030.version_mismatch, true);
+
+      // restart (WITHOUT --port) cleanly stops legacy v0.3.0 via HMAC-verified SIGTERM AND preserves exact non-default port!
+      const upgraded = await restartStandaloneConsole({
+        dataDir: legacyDir,
+        spawnSpec: testSpawnSpec,
+        env,
+      });
+      trackTestPid(cleanupPids, upgraded.pid);
+      assert.equal(upgraded.ok, true);
+      assert.equal(upgraded.restarted, true);
+      assert.equal(upgraded.previous_version, '0.3.0');
+      assert.equal(upgraded.version, MILESTONE_FLOW_CLI_VERSION);
+      assert.equal(Number(new URL(upgraded.endpoint).port), legacyPort, 'restart MUST preserve non-default port');
+
+      // restart with an occupied explicit port MUST fail with PORT_IN_USE WITHOUT stopping the healthy console!
+      blockerServer = createRawHttpServer((_req, res) => { res.writeHead(200); res.end('busy'); });
+      await new Promise((r) => blockerServer.listen(0, '127.0.0.1', r));
+      const busyPort = blockerServer.address().port;
+      await assert.rejects(
+        () => restartStandaloneConsole({ dataDir: legacyDir, port: busyPort, spawnSpec: testSpawnSpec, env }),
+        (err) => Boolean(err && err.reason_code === 'PORT_IN_USE'),
+      );
+      const stillHealthy = await getStandaloneConsoleStatus({ dataDir: legacyDir, env });
+      assert.equal(stillHealthy.running, true);
+      assert.equal(stillHealthy.instance_id, upgraded.instance_id);
+
+      await stopStandaloneConsole({ dataDir: legacyDir, env });
+
+      // 5b. Concurrent open --autostart race (4 simultaneous double-click calls on one fresh dataDir -> 4/4 succeed!)
+      const raceDir = join(tmp, 'autostart-race');
+      cleanupDirs.push(raceDir);
+      const raceResults = await Promise.all([
+        openStandaloneConsole({ dataDir: raceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: testSpawnSpec, env }),
+        openStandaloneConsole({ dataDir: raceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: testSpawnSpec, env }),
+        openStandaloneConsole({ dataDir: raceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: testSpawnSpec, env }),
+        openStandaloneConsole({ dataDir: raceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: testSpawnSpec, env }),
+      ]);
+      for (const r of raceResults) {
+        assert.equal(r.ok, true);
+        assert.equal(r.endpoint, raceResults[0].endpoint);
+      }
+      const raceStatus = await getStandaloneConsoleStatus({ dataDir: raceDir, env });
+      assert.equal(raceStatus.running, true);
+      trackTestPid(cleanupPids, raceStatus.pid);
+      await stopStandaloneConsole({ dataDir: raceDir, env });
+    }
+  } finally {
+    if (blockerServer) {
+      await new Promise((r) => blockerServer.close(() => r()));
+    }
+    for (const d of cleanupDirs) {
+      for (const f of ['console-state.json', 'console.lock']) {
+        try {
+          const p = join(d, f);
+          if (existsSync(p)) {
+            const parsed = JSON.parse(readFileSync(p, 'utf8'));
+            if (typeof parsed?.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 1) {
+              trackTestPid(cleanupPids, parsed.pid, parsed.birth_identity ?? null);
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      try { await stopStandaloneConsole({ dataDir: d, env, timeoutMs: 2500 }); } catch { /* ignore */ }
+    }
+    await cleanupTrackedTestPids(cleanupPids);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CONS-18: R3 hardening — live birth_identity lock survives EHOSTUNREACH/ENETUNREACH/ECONNREFUSED, delayed concurrent autostart loser cannot resurrect after stop, and dlx-tools is not ephemeral', async () => {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'mf-standalone-r3-')));
+  const env = { ...process.env, HOME: tmp, USERPROFILE: tmp, MILESTONE_FLOW_HOME: join(tmp, 'mf-home') };
+  const mainEntry = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
+  const testSpawnSpec = { command: process.execPath, prefixArgs: [mainEntry] };
+  const cleanupPids = [];
+  const cleanupDirs = [];
+
+  try {
+    // 1. Tight yarn dlx matching: non-numeric dlx-tools directory is NOT ephemeral
+    const nonEphemeralDlx = detectCliRuntimeInfo({
+      execPath: '/usr/local/bin/node',
+      argv1: '/var/projects/dlx-tools/node_modules/milestone-flow/bin/milestone-flow.mjs',
+      platform: 'linux',
+      compiledBinary: false,
+    });
+    assert.equal(nonEphemeralDlx.is_ephemeral_npx, false);
+    assert.equal(nonEphemeralDlx.channel, 'npm');
+
+    // 2. Live verified birth_identity lock/state MUST survive EHOSTUNREACH, ENETUNREACH, and ECONNREFUSED
+    if (process.platform !== 'win32') {
+      const liveGuardDir = join(tmp, 'live-lock-guard');
+      mkdirSync(liveGuardDir, { recursive: true });
+      const selfBirth = inspectProcessBirth(process.pid).identity;
+      assert.ok(selfBirth);
+      writeFileSync(
+        join(liveGuardDir, 'console.lock'),
+        JSON.stringify({ version: 1, pid: process.pid, instance_id: 'live-guard-inst', created_at: new Date().toISOString(), birth_identity: selfBirth }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(liveGuardDir, 'console-state.json'),
+        JSON.stringify({ version: 1, instance_id: 'live-guard-inst', pid: process.pid, endpoint: 'http://127.0.0.1:1', data_dir: liveGuardDir, started_at: new Date().toISOString(), birth_identity: selfBirth }),
+        { mode: 0o600 },
+      );
+      for (const errCode of ['EHOSTUNREACH', 'ENETUNREACH', 'ECONNREFUSED']) {
+        await assert.rejects(
+          () =>
+            stopStandaloneConsole({
+              dataDir: liveGuardDir,
+              env,
+              fetchFn: async () => { const e = new Error(`connect ${errCode}`); e.code = errCode; throw e; },
+            }),
+          (err) => Boolean(err && err.reason_code === 'SERVER_IDENTITY_MISMATCH'),
+          `stop must keep live lock on ${errCode}`,
+        );
+        assert.equal(existsSync(join(liveGuardDir, 'console.lock')), true, `live lock must survive ${errCode}`);
+        assert.equal(existsSync(join(liveGuardDir, 'console-state.json')), true, `live state must survive ${errCode}`);
+      }
+      const secondSrv = createStandaloneConsoleServer({
+        dataDir: liveGuardDir,
+        port: 0,
+        startRunner: false,
+        probeAdaptersOnStart: false,
+        env,
+      });
+      await assert.rejects(
+        () => secondSrv.start(),
+        (err) => Boolean(err && err.reason_code === 'CONSOLE_ALREADY_RUNNING'),
+      );
+      assert.equal(existsSync(join(liveGuardDir, 'console.lock')), true);
+
+      // 2b. v0.4.0+ unverified birth_identity_state MUST fail closed (NOT be mistaken for legacy v0.3.0) even on ECONNREFUSED!
+      const unverifiedDir = join(tmp, 'unverified-birth-guard');
+      mkdirSync(unverifiedDir, { recursive: true });
+      writeFileSync(
+        join(unverifiedDir, 'console.lock'),
+        JSON.stringify({ version: 1, pid: process.pid, instance_id: 'unverified-inst', created_at: new Date().toISOString(), birth_identity_state: 'unverified' }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(unverifiedDir, 'console-state.json'),
+        JSON.stringify({ version: 1, instance_id: 'unverified-inst', pid: process.pid, endpoint: 'http://127.0.0.1:1', data_dir: unverifiedDir, started_at: new Date().toISOString(), cli_version: MILESTONE_FLOW_CLI_VERSION, birth_identity_state: 'unverified' }),
+        { mode: 0o600 },
+      );
+      await assert.rejects(
+        () => stopStandaloneConsole({ dataDir: unverifiedDir, env }),
+        (err) => Boolean(err && err.reason_code === 'SERVER_IDENTITY_MISMATCH'),
+      );
+      assert.equal(existsSync(join(unverifiedDir, 'console.lock')), true);
+      const unverifiedSecond = createStandaloneConsoleServer({
+        dataDir: unverifiedDir,
+        port: 0,
+        startRunner: false,
+        probeAdaptersOnStart: false,
+        env,
+      });
+      await assert.rejects(
+        () => unverifiedSecond.start(),
+        (err) => Boolean(err && err.reason_code === 'CONSOLE_ALREADY_RUNNING'),
+      );
+      assert.equal(existsSync(join(unverifiedDir, 'console.lock')), true);
+
+      // 2c. Cross-source birth_identity (e.g. attempt_supervisor vs ps_lstart): >5s gap proves PID reuse & self-heals; <=5s stays fail-closed!
+      const altSource = selfBirth.source === 'ps_lstart' ? 'attempt_supervisor' : 'ps_lstart';
+      const staleCrossSource = {
+        ...selfBirth,
+        source: altSource,
+        start_sec: String(Math.max(1, Number(selfBirth.start_sec) - 7200)),
+        start_usec: '0',
+      };
+      delete staleCrossSource.start_ticks;
+      const closeCrossSource = {
+        ...selfBirth,
+        source: altSource,
+        start_sec: String(Math.max(1, Number(selfBirth.start_sec) - 3)),
+        start_usec: '0',
+      };
+      delete closeCrossSource.start_ticks;
+      assert.equal(isPersistedOwnerPotentiallyAlive(selfBirth, staleCrossSource), false);
+      assert.equal(isPersistedOwnerPotentiallyAlive(selfBirth, closeCrossSource), true);
+
+      const crossReuseDir = join(tmp, 'cross-source-reuse');
+      mkdirSync(crossReuseDir, { recursive: true });
+      writeFileSync(
+        join(crossReuseDir, 'console.lock'),
+        JSON.stringify({ version: 1, pid: process.pid, instance_id: 'cross-stale-inst', created_at: new Date().toISOString(), birth_identity: staleCrossSource, birth_identity_state: 'verified' }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(crossReuseDir, 'console-state.json'),
+        JSON.stringify({ version: 1, instance_id: 'cross-stale-inst', pid: process.pid, endpoint: 'http://127.0.0.1:1', data_dir: crossReuseDir, started_at: new Date().toISOString(), birth_identity: staleCrossSource, birth_identity_state: 'verified' }),
+        { mode: 0o600 },
+      );
+      const crossStop = await stopStandaloneConsole({ dataDir: crossReuseDir, env });
+      assert.equal(crossStop.stale_cleaned, true);
+      assert.equal(existsSync(join(crossReuseDir, 'console.lock')), false);
+      assert.equal(existsSync(join(crossReuseDir, 'console-state.json')), false);
+    }
+
+    // 3. Delayed concurrent autostart loser MUST be terminated before returning so it CANNOT resurrect after stop
+    let loopbackTcpAllowed = false;
+    const probeSrv = createRawHttpServer((_req, res) => { res.writeHead(200); res.end('ok'); });
+    try {
+      await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+      const pPort = probeSrv.address().port;
+      const pRes = await fetch(`http://127.0.0.1:${pPort}/`);
+      loopbackTcpAllowed = pRes.status === 200;
+    } catch {
+      loopbackTcpAllowed = false;
+    } finally {
+      await new Promise((r) => probeSrv.close(() => r()));
+    }
+
+    if (loopbackTcpAllowed && process.platform !== 'win32') {
+      const delayRaceDir = join(tmp, 'autostart-delay-race');
+      cleanupDirs.push(delayRaceDir);
+      const delayPidFile = join(tmp, 'delayed-serve.pid');
+      const delayScript = join(tmp, 'delayed-serve.mjs');
+      writeFileSync(
+        delayScript,
+        `import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(delayPidFile)}, String(process.pid));
+setTimeout(() => process.exit(0), 12000);
+await new Promise((r) => setTimeout(r, 900));
+const res = spawnSync(process.execPath, [${JSON.stringify(mainEntry)}, ...process.argv.slice(2)], { stdio: 'ignore' });
+process.exit(res.status ?? 1);
+`,
+      );
+      const [fastRes, slowRes] = await Promise.all([
+        openStandaloneConsole({ dataDir: delayRaceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: testSpawnSpec, env }),
+        openStandaloneConsole({ dataDir: delayRaceDir, noOpen: true, autostart: true, autostartPort: 0, spawnSpec: { command: process.execPath, prefixArgs: [delayScript] }, env }),
+      ]);
+      assert.equal(fastRes.ok, true);
+      assert.equal(slowRes.ok, true);
+      assert.equal(slowRes.endpoint, fastRes.endpoint);
+      const delayStop = await stopStandaloneConsole({ dataDir: delayRaceDir, env });
+      assert.equal(delayStop.ok, true);
+      assert.equal(delayStop.stopped, true);
+      await new Promise((r) => setTimeout(r, 1200));
+      const afterDelayStatus = await getStandaloneConsoleStatus({ dataDir: delayRaceDir, env });
+      assert.equal(afterDelayStatus.running, false, 'Delayed concurrent autostart loser MUST NOT resurrect console after stop');
+      assert.equal(existsSync(join(delayRaceDir, 'console.lock')), false);
+    }
+  } finally {
+    for (const d of cleanupDirs) {
+      for (const f of ['console-state.json', 'console.lock']) {
+        try {
+          const p = join(d, f);
+          if (existsSync(p)) {
+            const parsed = JSON.parse(readFileSync(p, 'utf8'));
+            if (typeof parsed?.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 1) {
+              trackTestPid(cleanupPids, parsed.pid, parsed.birth_identity ?? null);
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      try { await stopStandaloneConsole({ dataDir: d, env, timeoutMs: 2500 }); } catch { /* ignore */ }
+    }
+    await cleanupTrackedTestPids(cleanupPids);
     rmSync(tmp, { recursive: true, force: true });
   }
 });

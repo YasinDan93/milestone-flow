@@ -2392,7 +2392,7 @@ const WEB_UI_JS = `
         \`
         : \`
           <div class="brand">
-            <h1>\${esc(t('ui.brand'))}</h1>
+            <h1>\${esc(t('ui.brand'))}\${publicBootstrap.app_version ? \` <span class="badge small" data-mf-version="1">v\${esc(publicBootstrap.app_version)}\${publicBootstrap.install_channel && publicBootstrap.install_channel !== 'source' ? ' · ' + esc(publicBootstrap.install_channel) : ''}</span>\` : ''}</h1>
             <span>\${esc(t('ui.tagline'))}</span>
           </div>
         \`;
@@ -5288,7 +5288,16 @@ function rejectCrossSiteWebUiFetch(request: HttpRequest, allowedOrigin?: string)
   }
 }
 
-export function mountBuiltInWebUi(app: HttpApp, hub: MultiProjectHub): void {
+export interface WebUiRuntimeMetadata {
+  readonly version?: string;
+  readonly install_channel?: string;
+}
+
+export function mountBuiltInWebUi(
+  app: HttpApp,
+  hub: MultiProjectHub,
+  runtimeMeta?: WebUiRuntimeMetadata,
+): void {
   const csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
   app.get('/assets/styles.css', async (request, reply) => {
@@ -5322,6 +5331,8 @@ export function mountBuiltInWebUi(app: HttpApp, hub: MultiProjectHub): void {
       initial_locale: initialLocale,
       pairing_required: true,
       catalogs: PUBLIC_UI_CATALOGS,
+      ...(runtimeMeta?.version ? { app_version: runtimeMeta.version } : {}),
+      ...(runtimeMeta?.install_channel ? { install_channel: runtimeMeta.install_channel } : {}),
     };
     const html = `<!doctype html>
 <html lang="${initialLocale}">

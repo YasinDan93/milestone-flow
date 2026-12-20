@@ -3,7 +3,12 @@
 // built-in node:http (http-compat.ts) and built-in SQLite (sqlite-compat.ts) — zero native addons.
 // Purely erasable TypeScript.
 
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
+import {
+  spawn,
+  spawnSync,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
@@ -20,11 +25,20 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createConnection } from 'node:net';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
+import { terminateWindowsProcessTree } from '../adapters/codex/codex-worker-parsing.ts';
 import { AutonomousDeliveryRunner, ensureAutonomousDeliverySchema } from '../application/autonomous-runner.ts';
+import {
+  inspectProcessBirth,
+  inspectProcessBirthViaPs,
+  isPersistedOwnerPotentiallyAlive,
+  isValidPersistedProcessIdentity,
+  matchesPersistedProcessIdentity,
+  type PersistedProcessIdentity,
+} from '../application/process-identity.ts';
 import {
   decideProjectConfigProposal,
   hasProjectCustomSettings,
@@ -53,6 +67,13 @@ import {
   isWorkspaceManualModeReadOnly,
   isWorkspaceManualOccupiedReadOnly,
 } from '../application/workspace-occupancy.ts';
+import {
+  detectCliRuntimeInfo,
+  resolveCurrentCliSpawnSpec,
+  type CliInstallChannel,
+  type CliRuntimeInfo,
+  type CliSpawnSpec,
+} from '../cli/install-channel.ts';
 import { MILESTONE_FLOW_CLI_VERSION } from '../cli/version.ts';
 import { defaultMilestoneFlowHome } from '../host/shared/storage-locator.ts';
 import { ProtocolError, protocolFailure } from '../protocol/errors.ts';
@@ -76,6 +97,8 @@ interface StandaloneAuthFile {
   readonly userInstallations: Record<string, Credential>;
 }
 
+type BirthIdentityState = 'verified' | 'unverified' | 'unsupported';
+
 export interface StandaloneStateFile {
   readonly version: 1;
   readonly instance_id: string;
@@ -83,6 +106,10 @@ export interface StandaloneStateFile {
   readonly endpoint: string;
   readonly data_dir: string;
   readonly started_at: string;
+  readonly cli_version?: string;
+  readonly install_channel?: CliInstallChannel;
+  readonly birth_identity?: PersistedProcessIdentity;
+  readonly birth_identity_state?: BirthIdentityState;
 }
 
 interface StandaloneLockFile {
@@ -90,6 +117,8 @@ interface StandaloneLockFile {
   readonly pid: number;
   readonly instance_id: string;
   readonly created_at: string;
+  readonly birth_identity?: PersistedProcessIdentity;
+  readonly birth_identity_state?: BirthIdentityState;
 }
 
 const ACTIVE_IN_PROCESS_DATA_DIRS = new Map<string, string>();
@@ -176,15 +205,89 @@ function releaseOwnedLockFile(filePath: string, instanceId: string): void {
   } catch { /* ignore cleanup error */ }
 }
 
-function acquireStandaloneConsoleLock(
+type RecordedProcessLiveness = 'dead' | 'alive_verified' | 'alive_unverified';
+
+function classifyRecordedProcessLiveness(
+  pid: number,
+  birthIdentity?: PersistedProcessIdentity,
+): RecordedProcessLiveness {
+  if (!isPidAliveCrossOs(pid)) return 'dead';
+  if (birthIdentity && isValidPersistedProcessIdentity(birthIdentity) && process.platform !== 'win32') {
+    try {
+      let live = inspectProcessBirth(pid);
+      if (live.absent) return 'dead';
+      if (live.unverified && process.platform === 'darwin') {
+        // When Darwin's native attempt_supervisor gets EPERM on a PID reused by another UID (e.g. root/syslogd),
+        // `/bin/ps` can still read the public kernel lstart for conservative anti-reclaim comparison (>5s gap proves reuse).
+        const psFallback = inspectProcessBirthViaPs(pid);
+        if (psFallback.absent) return 'dead';
+        if (psFallback.identity) live = psFallback;
+      }
+      if (live.identity) {
+        return isPersistedOwnerPotentiallyAlive(live.identity, birthIdentity)
+          ? 'alive_verified'
+          : 'dead';
+      }
+      return 'alive_unverified';
+    } catch {
+      return 'alive_unverified';
+    }
+  }
+  return 'alive_unverified';
+}
+
+function isRecordedProcessProvablyDead(pid: number, birthIdentity?: PersistedProcessIdentity): boolean {
+  return classifyRecordedProcessLiveness(pid, birthIdentity) === 'dead';
+}
+
+function isBirthIdentityStateValid(value: unknown): value is BirthIdentityState {
+  return value === 'verified' || value === 'unverified' || value === 'unsupported';
+}
+
+function isStaleByLivenessOrLegacyRefusal(input: {
+  readonly pid: number;
+  readonly birthIdentity?: PersistedProcessIdentity | undefined;
+  readonly fallbackBirthIdentity?: PersistedProcessIdentity | undefined;
+  readonly birthIdentityState?: BirthIdentityState | undefined;
+  readonly fallbackBirthIdentityState?: BirthIdentityState | undefined;
+  readonly connectionRefused: boolean;
+  readonly allowLegacyRefusalFallback: boolean;
+}): boolean {
+  const primaryBirth =
+    input.birthIdentity && isValidPersistedProcessIdentity(input.birthIdentity)
+      ? input.birthIdentity
+      : undefined;
+  const secondaryBirth =
+    input.fallbackBirthIdentity && isValidPersistedProcessIdentity(input.fallbackBirthIdentity)
+      ? input.fallbackBirthIdentity
+      : undefined;
+  const effectiveBirth = primaryBirth ?? secondaryBirth;
+  const effectiveState =
+    (isBirthIdentityStateValid(input.birthIdentityState) ? input.birthIdentityState : undefined) ??
+    (isBirthIdentityStateValid(input.fallbackBirthIdentityState) ? input.fallbackBirthIdentityState : undefined);
+  const liveness = classifyRecordedProcessLiveness(input.pid, effectiveBirth);
+  if (liveness === 'dead') return true;
+  if (liveness === 'alive_verified') return false;
+  // Fail closed whenever a valid birth_identity was persisted OR a v0.4.0+ POSIX instance explicitly
+  // recorded birth_identity_state as verified/unverified (never treat unverified v0.4.0+ as legacy v0.3.0!).
+  if (effectiveBirth || effectiveState === 'verified' || effectiveState === 'unverified') return false;
+  // Genuine legacy pre-0.4.0 lock/state (no birth_identity_state) or Windows ('unsupported'):
+  // only a genuine direct-loopback ECONNREFUSED allows reclamation.
+  return input.allowLegacyRefusalFallback && input.connectionRefused;
+}
+
+async function acquireStandaloneConsoleLock(
   dataDir: string,
   instanceId: string,
-): { readonly canonicalDataDir: string; readonly lockPath: string } {
+  selfBirthIdentity?: PersistedProcessIdentity,
+  selfBirthIdentityState?: BirthIdentityState,
+): Promise<{ readonly canonicalDataDir: string; readonly lockPath: string }> {
   assertNotSymlink(dataDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const canonicalDataDir = realpathSync(dataDir);
   const lockPath = join(canonicalDataDir, 'console.lock');
   const reclaimPath = join(canonicalDataDir, 'console.lock.reclaim');
+  const statePath = join(canonicalDataDir, 'console-state.json');
   const alreadyRunningMessage =
     `Another standalone Milestone Flow console is already running for data directory "${canonicalDataDir}" ` +
     `(lock file: "${lockPath}"). If no Milestone Flow process is running, remove "${lockPath}" (and "${reclaimPath}" if present) and retry.`;
@@ -194,16 +297,15 @@ function acquireStandaloneConsoleLock(
     throw new ProtocolError('CONFLICT', alreadyRunningMessage, 'CONSOLE_ALREADY_RUNNING');
   }
 
-  const lockPayload = JSON.stringify(
-    {
-      version: 1,
-      pid: process.pid,
-      instance_id: instanceId,
-      created_at: new Date().toISOString(),
-    } satisfies StandaloneLockFile,
-    null,
-    2,
-  ) + '\n';
+  const lockDocObj: StandaloneLockFile = {
+    version: 1,
+    pid: process.pid,
+    instance_id: instanceId,
+    created_at: new Date().toISOString(),
+    ...(selfBirthIdentityState ? { birth_identity_state: selfBirthIdentityState } : {}),
+    ...(selfBirthIdentity ? { birth_identity: selfBirthIdentity } : {}),
+  };
+  const lockPayload = JSON.stringify(lockDocObj, null, 2) + '\n';
 
   if (!tryCreateExclusiveFileNoFollow(lockPath, lockPayload, 0o600)) {
     // Serialize stale-lock inspection & reclamation behind an exclusive reclaim guard file so
@@ -234,11 +336,69 @@ function acquireStandaloneConsoleLock(
           !Number.isSafeInteger(existing.pid) ||
           existing.pid <= 0 ||
           typeof existing.instance_id !== 'string' ||
-          existing.instance_id.length === 0 ||
-          isPidAliveCrossOs(existing.pid)
+          existing.instance_id.length === 0
         ) {
           throw new ProtocolError('CONFLICT', alreadyRunningMessage, 'CONSOLE_ALREADY_RUNNING');
         }
+
+        const existingState = readJsonNoSymlink<StandaloneStateFile>(statePath);
+        const matchingState =
+          existingState &&
+          existingState.instance_id === existing.instance_id &&
+          existingState.pid === existing.pid
+            ? existingState
+            : null;
+        const persistedBirth =
+          (existing.birth_identity && isValidPersistedProcessIdentity(existing.birth_identity)
+            ? existing.birth_identity
+            : undefined) ??
+          (matchingState?.birth_identity && isValidPersistedProcessIdentity(matchingState.birth_identity)
+            ? matchingState.birth_identity
+            : undefined);
+        const persistedBirthState =
+          (isBirthIdentityStateValid(existing.birth_identity_state) ? existing.birth_identity_state : undefined) ??
+          (isBirthIdentityStateValid(matchingState?.birth_identity_state)
+            ? matchingState?.birth_identity_state
+            : undefined);
+
+        let provablyDead = isRecordedProcessProvablyDead(existing.pid, persistedBirth);
+        let staleStateToClean = provablyDead && matchingState !== null;
+        if (
+          !provablyDead &&
+          !persistedBirth &&
+          (persistedBirthState === undefined || persistedBirthState === 'unsupported') &&
+          matchingState &&
+          typeof matchingState.endpoint === 'string' &&
+          matchingState.endpoint.length > 0
+        ) {
+          // Legacy pre-0.4.0 locks (no birth_identity_state) or Windows ('unsupported') PID reuse:
+          // only when NO v0.4.0+ POSIX birth_identity / unverified marker exists AND direct loopback receives ECONNREFUSED.
+          try {
+            const ep = normalizeLoopbackEndpoint(matchingState.endpoint);
+            const health = await probeStandaloneHealth(ep, directLoopbackHttpFetch);
+            if (
+              isStaleByLivenessOrLegacyRefusal({
+                pid: existing.pid,
+                birthIdentity: existing.birth_identity,
+                fallbackBirthIdentity: matchingState.birth_identity,
+                birthIdentityState: existing.birth_identity_state,
+                fallbackBirthIdentityState: matchingState.birth_identity_state,
+                connectionRefused: health.connection_refused,
+                allowLegacyRefusalFallback: true,
+              })
+            ) {
+              provablyDead = true;
+              staleStateToClean = true;
+            }
+          } catch {
+            // Keep fail-closed when endpoint is invalid or probe fails ambiguously.
+          }
+        }
+
+        if (!provablyDead) {
+          throw new ProtocolError('CONFLICT', alreadyRunningMessage, 'CONSOLE_ALREADY_RUNNING');
+        }
+
         try {
           unlinkSync(lockPath);
         } catch (err) {
@@ -246,6 +406,14 @@ function acquireStandaloneConsoleLock(
           if (code !== 'ENOENT') {
             throw new ProtocolError('CONFLICT', alreadyRunningMessage, 'CONSOLE_ALREADY_RUNNING');
           }
+        }
+        if (staleStateToClean) {
+          try {
+            const stNow = readJsonNoSymlink<StandaloneStateFile>(statePath);
+            if (stNow && stNow.instance_id === existing.instance_id) {
+              unlinkSync(statePath);
+            }
+          } catch { /* ignore */ }
         }
       }
 
@@ -413,6 +581,8 @@ export interface StandaloneConsoleOptions {
   readonly startRunner?: boolean;
   readonly probeAdaptersOnStart?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly runtimeInfo?: CliRuntimeInfo;
+  readonly onShutdownRequested?: () => void;
 }
 
 export interface StandaloneConsoleHandle {
@@ -429,6 +599,7 @@ export function createStandaloneConsoleServer(options: StandaloneConsoleOptions 
   const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
   const instanceId = randomUUID();
   const port = options.port ?? STANDALONE_DEFAULT_PORT;
+  const runtimeInfo = options.runtimeInfo ?? detectCliRuntimeInfo();
   const authPath = join(dataDir, 'console-auth.json');
   const controlDbPath = join(dataDir, 'control.sqlite');
 
@@ -762,8 +933,33 @@ export function createStandaloneConsoleServer(options: StandaloneConsoleOptions 
     protocol_version: '1.0',
     mode: 'standalone',
     version: MILESTONE_FLOW_CLI_VERSION,
+    install_channel: runtimeInfo.channel,
     instance_id: instanceId,
   }));
+
+  let shutdownScheduled = false;
+  app.post('/api/v1/host/shutdown', async (request) => {
+    const cred = authenticated.get(request);
+    if (!cred || cred.actor_kind !== 'control') {
+      throw new ProtocolError('FORBIDDEN', 'Control installation authority is required.');
+    }
+    if (!shutdownScheduled) {
+      shutdownScheduled = true;
+      setImmediate(() => {
+        if (options.onShutdownRequested) {
+          options.onShutdownRequested();
+        } else {
+          void stopInternal();
+        }
+      });
+    }
+    return {
+      ok: true,
+      stopping: true,
+      instance_id: instanceId,
+      version: MILESTONE_FLOW_CLI_VERSION,
+    };
+  });
 
   // Zero-secret HMAC-SHA256 challenge-response so `milestone-flow open` proves this loopback port
   // belongs to the live standalone console holding console-auth.json BEFORE sending any Bearer token.
@@ -804,7 +1000,10 @@ export function createStandaloneConsoleServer(options: StandaloneConsoleOptions 
     baseResolveCredential(token)?.actor_kind === 'control';
 
   mountMultiProjectRoutes(app, hub, (req) => authenticated.get(req), isControlTokenActive);
-  mountBuiltInWebUi(app, hub);
+  mountBuiltInWebUi(app, hub, {
+    version: MILESTONE_FLOW_CLI_VERSION,
+    install_channel: runtimeInfo.channel,
+  });
 
   const stateFilePath = join(dataDir, 'console-state.json');
 
@@ -861,8 +1060,11 @@ export function createStandaloneConsoleServer(options: StandaloneConsoleOptions 
         return { endpoint: boundEndpoint, instance_id: instanceId, data_dir: dataDir };
       }
       desiredService = 'running';
+      const selfBirth = process.platform !== 'win32' ? inspectProcessBirth(process.pid).identity ?? undefined : undefined;
+      const selfBirthState: BirthIdentityState =
+        process.platform === 'win32' ? 'unsupported' : selfBirth ? 'verified' : 'unverified';
       // 1. Acquire exclusive single-instance lock BEFORE touching DB or binding port.
-      heldLock = acquireStandaloneConsoleLock(dataDir, instanceId);
+      heldLock = await acquireStandaloneConsoleLock(dataDir, instanceId, selfBirth, selfBirthState);
       try {
         // 2. Bind loopback HTTP port BEFORE mutating control.sqlite or registering workspaces.
         boundEndpoint = await app.listen({ host: '127.0.0.1', port });
@@ -904,6 +1106,10 @@ export function createStandaloneConsoleServer(options: StandaloneConsoleOptions 
           endpoint: boundEndpoint,
           data_dir: dataDir,
           started_at: new Date().toISOString(),
+          cli_version: MILESTONE_FLOW_CLI_VERSION,
+          install_channel: runtimeInfo.channel,
+          birth_identity_state: selfBirthState,
+          ...(selfBirth ? { birth_identity: selfBirth } : {}),
         };
         writeFileNoFollowAtomic(stateFilePath, JSON.stringify(stateDoc, null, 2) + '\n', 0o600);
         if (options.startRunner !== false) {
@@ -1196,55 +1402,31 @@ function directLoopbackHttpFetch(
   });
 }
 
-export interface OpenStandaloneConsoleOptions {
-  readonly dataDir?: string;
-  readonly endpoint?: string;
-  readonly noOpen?: boolean;
-  readonly fetchFn?: typeof fetch;
-  readonly spawnFn?: StandaloneSpawnFn;
-  readonly platform?: NodeJS.Platform;
-  readonly env?: Readonly<Record<string, string | undefined>>;
+type LoopbackFetchFn = (
+  url: string,
+  init?: { readonly method?: string; readonly headers?: Record<string, string>; readonly body?: string },
+) => Promise<DirectLoopbackResponse>;
+
+interface ProbedStandaloneHealth {
+  readonly reachable: boolean;
+  readonly connection_refused: boolean;
+  readonly version: string | null;
+  readonly install_channel: CliInstallChannel | null;
+  readonly instance_id: string | null;
 }
 
-export interface OpenStandaloneConsoleResult {
-  readonly ok: true;
-  readonly endpoint: string;
-  readonly opened: boolean;
-  readonly expires_at: string;
-  readonly delegated_scopes_count: number;
+function isConnectionRefusedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (code.length > 0) {
+    return code === 'ECONNREFUSED';
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('ECONNREFUSED');
 }
 
-export async function openStandaloneConsole(
-  options: OpenStandaloneConsoleOptions = {},
-): Promise<OpenStandaloneConsoleResult> {
-  const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
-  const authPath = join(dataDir, 'console-auth.json');
-  assertNotSymlink(authPath);
-  const authDoc = readJsonNoSymlink<StandaloneAuthFile>(authPath);
-  if (!authDoc || !authDoc.userInstallations) {
-    throw new ProtocolError(
-      'FORBIDDEN',
-      `No standalone console auth found at ${authPath}. Start the console first with "milestone-flow serve".`,
-    );
-  }
-
-  let endpoint = options.endpoint?.trim();
-  let expectedInstanceId: string | null = null;
-  if (!endpoint) {
-    const statePath = join(dataDir, 'console-state.json');
-    assertNotSymlink(statePath);
-    const stateDoc = readJsonNoSymlink<StandaloneStateFile>(statePath);
-    if (!stateDoc?.endpoint) {
-      throw new ProtocolError(
-        'PROJECT_UNAVAILABLE',
-        'Standalone Milestone Flow console is not running. Start it with "milestone-flow serve".',
-      );
-    }
-    endpoint = stateDoc.endpoint;
-    expectedInstanceId = typeof stateDoc.instance_id === 'string' && stateDoc.instance_id.length > 0
-      ? stateDoc.instance_id
-      : null;
-  }
+function normalizeLoopbackEndpoint(rawEndpoint: string): string {
+  let endpoint = rawEndpoint.trim();
   while (endpoint.endsWith('/')) {
     endpoint = endpoint.slice(0, -1);
   }
@@ -1255,25 +1437,106 @@ export async function openStandaloneConsole(
   ) {
     throw new ProtocolError('FORBIDDEN', 'Standalone console endpoint must be loopback HTTP.');
   }
+  return endpoint;
+}
 
+function extractLoopbackPort(rawEndpoint: string): number | undefined {
+  try {
+    const parsed = new URL(normalizeLoopbackEndpoint(rawEndpoint));
+    if (!parsed.port) return undefined;
+    const n = Number(parsed.port);
+    return Number.isSafeInteger(n) && n >= 1 && n <= 65535 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function probeLoopbackPortBindable(port: number): Promise<boolean> {
+  return await new Promise<boolean>((resolveOk) => {
+    const srv = createNetServer();
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolveOk(ok);
+    };
+    srv.once('error', () => {
+      try { srv.close(); } catch { /* ignore */ }
+      done(false);
+    });
+    srv.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      srv.close(() => done(true));
+    });
+  });
+}
+
+async function probeStandaloneHealth(
+  endpoint: string,
+  fetchFn: LoopbackFetchFn = directLoopbackHttpFetch,
+): Promise<ProbedStandaloneHealth> {
+  try {
+    const res = await fetchFn(`${endpoint}/api/v1/health`, { method: 'GET' });
+    if (res.status !== 200) {
+      return { reachable: false, connection_refused: false, version: null, install_channel: null, instance_id: null };
+    }
+    const parsed = (await res.json()) as {
+      application?: unknown;
+      version?: unknown;
+      install_channel?: unknown;
+      instance_id?: unknown;
+    };
+    if (parsed.application !== 'milestone-flow') {
+      return { reachable: false, connection_refused: false, version: null, install_channel: null, instance_id: null };
+    }
+    const rawChannel = parsed.install_channel;
+    const channel: CliInstallChannel | null =
+      rawChannel === 'binary' || rawChannel === 'npm' || rawChannel === 'npx' || rawChannel === 'source'
+        ? rawChannel
+        : null;
+    return {
+      reachable: true,
+      connection_refused: false,
+      version: typeof parsed.version === 'string' && parsed.version.length > 0 ? parsed.version : null,
+      install_channel: channel,
+      instance_id: typeof parsed.instance_id === 'string' && parsed.instance_id.length > 0 ? parsed.instance_id : null,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      connection_refused: isConnectionRefusedError(err),
+      version: null,
+      install_channel: null,
+      instance_id: null,
+    };
+  }
+}
+
+function readSortedControlTokens(dataDir: string): readonly string[] {
+  const authPath = join(dataDir, 'console-auth.json');
+  assertNotSymlink(authPath);
+  const authDoc = readJsonNoSymlink<StandaloneAuthFile>(authPath);
+  if (!authDoc || !authDoc.userInstallations) {
+    throw new ProtocolError(
+      'FORBIDDEN',
+      `No standalone console auth found at ${authPath}. Start the console first with "milestone-flow serve".`,
+    );
+  }
   const controlEntries = Object.entries(authDoc.userInstallations)
     .filter((entry): entry is [string, Credential] => Boolean(entry[1] && entry[1].actor_kind === 'control'))
     .sort((a, b) => (b[1].scopes?.length ?? 0) - (a[1].scopes?.length ?? 0));
   if (controlEntries.length === 0) {
     throw new ProtocolError('FORBIDDEN', 'No control credential configured in console-auth.json.');
   }
+  return controlEntries.map(([tok]) => tok);
+}
 
-  const fetchFn: (
-    url: string,
-    init?: { readonly method?: string; readonly headers?: Record<string, string>; readonly body?: string },
-  ) => Promise<DirectLoopbackResponse> = options.fetchFn
-    ? (url, init) => options.fetchFn!(url, init)
-    : directLoopbackHttpFetch;
-  let pairData: { url: string; expires_at: string; delegated_scopes?: unknown[] } | null = null;
-  let lastStatus = 0;
-  let serverProofVerified = false;
-  for (const [ctrlToken] of controlEntries) {
-    // Cryptographically prove the target loopback endpoint holds our control secret BEFORE sending Bearer token.
+async function verifyStandaloneControlProof(
+  endpoint: string,
+  controlTokens: readonly string[],
+  expectedInstanceId: string | null,
+  fetchFn: LoopbackFetchFn,
+): Promise<{ readonly token: string; readonly instance_id: string } | null> {
+  for (const ctrlToken of controlTokens) {
     const challenge = randomBytes(32).toString('hex');
     const keyId = sha256Hex(ctrlToken).slice(0, 16);
     const proofRes = await fetchFn(`${endpoint}/api/v1/host/server-proof`, {
@@ -1281,7 +1544,6 @@ export async function openStandaloneConsole(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ challenge, key_id: keyId }),
     });
-    lastStatus = proofRes.status;
     if (proofRes.status !== 200) continue;
     let proofParsed: { ok?: unknown; instance_id?: unknown; proof?: unknown };
     try {
@@ -1305,6 +1567,879 @@ export async function openStandaloneConsole(
     if (!equalHexDigest(expectedProof, proofParsed.proof)) {
       continue;
     }
+    return { token: ctrlToken, instance_id: proofParsed.instance_id };
+  }
+  return null;
+}
+
+export interface StandaloneConsoleStatusOptions {
+  readonly dataDir?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fetchFn?: typeof fetch;
+  readonly runtimeInfo?: CliRuntimeInfo;
+}
+
+export interface StandaloneConsoleStatusResult {
+  readonly ok: true;
+  readonly running: boolean;
+  readonly stale_state: boolean;
+  readonly cli_version: string;
+  readonly install_channel: CliInstallChannel;
+  readonly running_version: string | null;
+  readonly running_install_channel: CliInstallChannel | null;
+  readonly version_mismatch: boolean;
+  readonly endpoint: string | null;
+  readonly pid: number | null;
+  readonly instance_id: string | null;
+  readonly data_dir: string;
+  readonly hint: string | null;
+}
+
+export async function getStandaloneConsoleStatus(
+  options: StandaloneConsoleStatusOptions = {},
+): Promise<StandaloneConsoleStatusResult> {
+  const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
+  const runtimeInfo = options.runtimeInfo ?? detectCliRuntimeInfo();
+  const statePath = join(dataDir, 'console-state.json');
+  assertNotSymlink(statePath);
+  const stateDoc = readJsonNoSymlink<StandaloneStateFile>(statePath);
+  if (!stateDoc?.endpoint) {
+    return {
+      ok: true,
+      running: false,
+      stale_state: false,
+      cli_version: runtimeInfo.version,
+      install_channel: runtimeInfo.channel,
+      running_version: null,
+      running_install_channel: null,
+      version_mismatch: false,
+      endpoint: null,
+      pid: null,
+      instance_id: null,
+      data_dir: dataDir,
+      hint: 'Standalone console is not running. Start it with "milestone-flow serve --open".',
+    };
+  }
+
+  let endpoint: string;
+  try {
+    endpoint = normalizeLoopbackEndpoint(stateDoc.endpoint);
+  } catch {
+    return {
+      ok: true,
+      running: false,
+      stale_state: true,
+      cli_version: runtimeInfo.version,
+      install_channel: runtimeInfo.channel,
+      running_version: null,
+      running_install_channel: null,
+      version_mismatch: false,
+      endpoint: null,
+      pid: typeof stateDoc.pid === 'number' ? stateDoc.pid : null,
+      instance_id: typeof stateDoc.instance_id === 'string' ? stateDoc.instance_id : null,
+      data_dir: dataDir,
+      hint: 'Stale console-state.json detected. Run "milestone-flow serve" to start cleanly.',
+    };
+  }
+
+  const fetchFn: LoopbackFetchFn = options.fetchFn
+    ? (url, init) => options.fetchFn!(url, init)
+    : directLoopbackHttpFetch;
+  const health = await probeStandaloneHealth(endpoint, fetchFn);
+  const expectedId = typeof stateDoc.instance_id === 'string' && stateDoc.instance_id.length > 0 ? stateDoc.instance_id : null;
+  const liveMatch = health.reachable && (expectedId === null || health.instance_id === expectedId);
+  if (!liveMatch) {
+    return {
+      ok: true,
+      running: false,
+      stale_state: true,
+      cli_version: runtimeInfo.version,
+      install_channel: runtimeInfo.channel,
+      running_version: null,
+      running_install_channel: null,
+      version_mismatch: false,
+      endpoint,
+      pid: typeof stateDoc.pid === 'number' ? stateDoc.pid : null,
+      instance_id: expectedId,
+      data_dir: dataDir,
+      hint: 'Console state file exists but server is unreachable. Run "milestone-flow serve --open" to start.',
+    };
+  }
+
+  const runningVersion = health.version ?? stateDoc.cli_version ?? null;
+  const runningChannel = health.install_channel ?? stateDoc.install_channel ?? null;
+  const versionMismatch = Boolean(runningVersion && runningVersion !== runtimeInfo.version);
+  return {
+    ok: true,
+    running: true,
+    stale_state: false,
+    cli_version: runtimeInfo.version,
+    install_channel: runtimeInfo.channel,
+    running_version: runningVersion,
+    running_install_channel: runningChannel,
+    version_mismatch: versionMismatch,
+    endpoint,
+    pid: typeof stateDoc.pid === 'number' ? stateDoc.pid : null,
+    instance_id: health.instance_id ?? expectedId,
+    data_dir: dataDir,
+    hint: versionMismatch
+      ? `Installed CLI (${runtimeInfo.version}) differs from running console (${runningVersion}). Run "milestone-flow restart" to apply the upgrade.`
+      : null,
+  };
+}
+
+export interface StopStandaloneConsoleOptions {
+  readonly dataDir?: string;
+  readonly timeoutMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fetchFn?: typeof fetch;
+}
+
+export interface StopStandaloneConsoleResult {
+  readonly ok: true;
+  readonly stopped: boolean;
+  readonly already_stopped: boolean;
+  readonly legacy_signal_fallback?: boolean;
+  readonly stale_cleaned?: boolean;
+  readonly data_dir: string;
+  readonly endpoint: string | null;
+  readonly instance_id: string | null;
+  readonly running_version: string | null;
+}
+
+export async function stopStandaloneConsole(
+  options: StopStandaloneConsoleOptions = {},
+): Promise<StopStandaloneConsoleResult> {
+  const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
+  const timeoutMs = Math.max(500, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const statePath = join(dataDir, 'console-state.json');
+  const lockPath = join(dataDir, 'console.lock');
+  assertNotSymlink(statePath);
+  const stateDoc = readJsonNoSymlink<StandaloneStateFile>(statePath);
+  if (!stateDoc?.endpoint) {
+    let staleCleaned = false;
+    const orphanLock = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+    if (
+      orphanLock &&
+      orphanLock.version === 1 &&
+      typeof orphanLock.pid === 'number' &&
+      isRecordedProcessProvablyDead(orphanLock.pid, orphanLock.birth_identity)
+    ) {
+      try {
+        const curLock = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+        if (curLock && curLock.instance_id === orphanLock.instance_id) {
+          unlinkSync(lockPath);
+          staleCleaned = true;
+        }
+      } catch { /* ignore */ }
+    }
+    return {
+      ok: true,
+      stopped: false,
+      already_stopped: true,
+      ...(staleCleaned ? { stale_cleaned: true } : {}),
+      data_dir: dataDir,
+      endpoint: null,
+      instance_id: null,
+      running_version: null,
+    };
+  }
+
+  const endpoint = normalizeLoopbackEndpoint(stateDoc.endpoint);
+  const expectedInstanceId =
+    typeof stateDoc.instance_id === 'string' && stateDoc.instance_id.length > 0 ? stateDoc.instance_id : null;
+  const fetchFn: LoopbackFetchFn = options.fetchFn
+    ? (url, init) => options.fetchFn!(url, init)
+    : directLoopbackHttpFetch;
+
+  const healthBefore = await probeStandaloneHealth(endpoint, fetchFn);
+  const liveBefore = healthBefore.reachable && (expectedInstanceId === null || healthBefore.instance_id === expectedInstanceId);
+  if (!liveBefore) {
+    const lockDocForCheck = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+    const matchingLock =
+      lockDocForCheck &&
+      lockDocForCheck.instance_id === expectedInstanceId &&
+      lockDocForCheck.pid === stateDoc.pid
+        ? lockDocForCheck
+        : null;
+    const provablyStopped = isStaleByLivenessOrLegacyRefusal({
+      pid: stateDoc.pid,
+      birthIdentity: stateDoc.birth_identity,
+      fallbackBirthIdentity: matchingLock?.birth_identity,
+      birthIdentityState: stateDoc.birth_identity_state,
+      fallbackBirthIdentityState: matchingLock?.birth_identity_state,
+      connectionRefused: healthBefore.connection_refused,
+      allowLegacyRefusalFallback: !options.fetchFn,
+    });
+    if (provablyStopped) {
+      let staleCleaned = false;
+      if (expectedInstanceId !== null) {
+        try {
+          const curState = readJsonNoSymlink<StandaloneStateFile>(statePath);
+          if (curState && curState.instance_id === expectedInstanceId) {
+            unlinkSync(statePath);
+            staleCleaned = true;
+          }
+        } catch { /* ignore */ }
+        try {
+          const curLock = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+          if (curLock && curLock.instance_id === expectedInstanceId) {
+            unlinkSync(lockPath);
+            staleCleaned = true;
+          }
+        } catch { /* ignore */ }
+      }
+      return {
+        ok: true,
+        stopped: false,
+        already_stopped: true,
+        ...(staleCleaned ? { stale_cleaned: true } : {}),
+        data_dir: dataDir,
+        endpoint,
+        instance_id: expectedInstanceId,
+        running_version: null,
+      };
+    }
+    throw new ProtocolError(
+      'FORBIDDEN',
+      `Target endpoint ${endpoint} failed Milestone Flow server identity verification; refusing to stop unverified process.`,
+      'SERVER_IDENTITY_MISMATCH',
+    );
+  }
+
+  const controlTokens = readSortedControlTokens(dataDir);
+  const verified = await verifyStandaloneControlProof(endpoint, controlTokens, expectedInstanceId, fetchFn);
+  if (!verified) {
+    throw new ProtocolError(
+      'FORBIDDEN',
+      `Target endpoint ${endpoint} failed Milestone Flow server identity verification; refusing to send shutdown credentials.`,
+      'SERVER_IDENTITY_MISMATCH',
+    );
+  }
+
+  const stopRes = await fetchFn(`${endpoint}/api/v1/host/shutdown`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${verified.token}`,
+      'content-type': 'application/json',
+    },
+    body: '{}',
+  });
+
+  let usedLegacySignalFallback = false;
+  const legacyVer = healthBefore.version ?? stateDoc.cli_version ?? 'pre-0.4.0';
+  if (stopRes.status === 404) {
+    // Running pre-0.4.0 server (e.g. v0.3.0) cryptographically proved it holds our control secret
+    // via HMAC /api/v1/host/server-proof, but predates POST /api/v1/host/shutdown.
+    const lockDoc = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+    const verifiedPid =
+      lockDoc &&
+      lockDoc.instance_id === verified.instance_id &&
+      stateDoc.instance_id === verified.instance_id &&
+      lockDoc.pid === stateDoc.pid &&
+      Number.isSafeInteger(lockDoc.pid) &&
+      lockDoc.pid > 1 &&
+      lockDoc.pid !== process.pid
+        ? lockDoc.pid
+        : null;
+
+    if (verifiedPid === null) {
+      throw new ProtocolError(
+        'PROJECT_UNAVAILABLE',
+        `Running legacy console (${legacyVer}) predates graceful HTTP shutdown and its local lock/state PID could not be corroborated. Please stop the older console process manually and retry.`,
+        'LEGACY_SHUTDOWN_UNSUPPORTED',
+      );
+    }
+
+    if (process.platform === 'win32') {
+      throw new ProtocolError(
+        'PROJECT_UNAVAILABLE',
+        `Running legacy console (${legacyVer}, PID ${verifiedPid}) predates graceful HTTP shutdown. Please stop PID ${verifiedPid} manually (Ctrl+C or Task Manager), then run "milestone-flow serve".`,
+        'LEGACY_SHUTDOWN_UNSUPPORTED',
+      );
+    }
+
+    if (lockDoc?.birth_identity && isValidPersistedProcessIdentity(lockDoc.birth_identity)) {
+      const liveBirth = inspectProcessBirth(verifiedPid);
+      if (
+        liveBirth.absent ||
+        liveBirth.unverified ||
+        !liveBirth.identity ||
+        !matchesPersistedProcessIdentity(liveBirth.identity, lockDoc.birth_identity)
+      ) {
+        throw new ProtocolError(
+          'PROJECT_UNAVAILABLE',
+          `Running legacy console (${legacyVer}, PID ${verifiedPid}) birth identity could not be verified; refusing to signal. Please stop PID ${verifiedPid} manually.`,
+          'LEGACY_SHUTDOWN_UNSUPPORTED',
+        );
+      }
+    }
+
+    try {
+      process.kill(verifiedPid, 'SIGTERM');
+      usedLegacySignalFallback = true;
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+      if (code !== 'ESRCH') {
+        throw new ProtocolError(
+          'PROJECT_UNAVAILABLE',
+          `Unable to signal legacy console (${legacyVer}, PID ${verifiedPid}): ${err instanceof Error ? err.message : String(err)}. Please stop PID ${verifiedPid} manually.`,
+          'LEGACY_SHUTDOWN_UNSUPPORTED',
+        );
+      }
+      usedLegacySignalFallback = true;
+    }
+  } else if (stopRes.status !== 200) {
+    throw new ProtocolError('FORBIDDEN', `Failed to stop standalone console (HTTP ${stopRes.status || 403}).`);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const h = await probeStandaloneHealth(endpoint, fetchFn);
+    const sameStillListening = h.reachable && h.instance_id === verified.instance_id;
+    const lockDoc = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+    const lockStillHeld = Boolean(lockDoc && lockDoc.instance_id === verified.instance_id);
+    if (!sameStillListening && !lockStillHeld) {
+      return {
+        ok: true,
+        stopped: true,
+        already_stopped: false,
+        ...(usedLegacySignalFallback ? { legacy_signal_fallback: true } : {}),
+        data_dir: dataDir,
+        endpoint,
+        instance_id: verified.instance_id,
+        running_version: healthBefore.version ?? stateDoc.cli_version ?? null,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  if (usedLegacySignalFallback) {
+    throw new ProtocolError(
+      'PROJECT_UNAVAILABLE',
+      `Legacy console (${legacyVer}, PID ${stateDoc.pid}) did not exit within ${timeoutMs}ms after SIGTERM. Please stop PID ${stateDoc.pid} manually.`,
+      'LEGACY_SHUTDOWN_TIMEOUT',
+    );
+  }
+  throw new ProtocolError(
+    'PROJECT_UNAVAILABLE',
+    `Timed out waiting ${timeoutMs}ms for standalone console ${verified.instance_id} to shut down.`,
+  );
+}
+
+async function terminateSpawnedStartupChild(
+  child: ReturnType<typeof spawn>,
+  childPid: number,
+  childBirth: PersistedProcessIdentity | null,
+  spawnState: { error: Error | null; exitCode: number | null },
+): Promise<boolean> {
+  if (spawnState.exitCode !== null || childPid <= 1) return true;
+
+  const isOriginalChildExited = (): boolean => {
+    if (spawnState.exitCode !== null || !isPidAliveCrossOs(childPid)) return true;
+    if (process.platform !== 'win32' && childBirth !== null) {
+      try {
+        const live = inspectProcessBirth(childPid);
+        if (live.absent) return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+  const canSafelySignal = (): boolean => {
+    if (isOriginalChildExited()) return false;
+    if (process.platform !== 'win32') {
+      if (childBirth === null) return false;
+      try {
+        const live = inspectProcessBirth(childPid);
+        if (live.absent || live.unverified || !live.identity) return false;
+        if (!matchesPersistedProcessIdentity(live.identity, childBirth)) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!canSafelySignal()) {
+    // Do NOT send any signal when birth identity is unverifiable or PID has been reused; wait briefly
+    // only in case Node/Bun's own child 'exit' event is still flushing, then report cleanup unconfirmed.
+    const flushDeadline = Date.now() + 120;
+    while (Date.now() < flushDeadline) {
+      if (isOriginalChildExited()) return true;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return isOriginalChildExited();
+  }
+
+  if (process.platform === 'win32') {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  } else {
+    try {
+      process.kill(-childPid, 'SIGTERM');
+    } catch {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }
+  }
+
+  const termDeadline = Date.now() + 800;
+  while (Date.now() < termDeadline) {
+    if (isOriginalChildExited()) return true;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  if (!isOriginalChildExited()) {
+    if (process.platform === 'win32') {
+      await terminateWindowsProcessTree(childPid, 1000);
+    } else if (canSafelySignal()) {
+      try {
+        process.kill(-childPid, 'SIGKILL');
+      } catch {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    } else {
+      return isOriginalChildExited();
+    }
+    const killDeadline = Date.now() + 700;
+    while (Date.now() < killDeadline) {
+      if (isOriginalChildExited()) return true;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+
+  return isOriginalChildExited();
+}
+
+export interface SpawnDetachedServeOptions {
+  readonly dataDir: string;
+  readonly port?: number;
+  readonly workspaces?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly previousInstanceId?: string | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly spawnSpec?: CliSpawnSpec;
+  readonly fetchFn?: typeof fetch;
+}
+
+export interface SpawnDetachedServeResult {
+  readonly endpoint: string;
+  readonly instance_id: string;
+  readonly pid: number;
+  readonly version: string | null;
+  readonly data_dir: string;
+}
+
+export async function spawnDetachedStandaloneServe(
+  options: SpawnDetachedServeOptions,
+): Promise<SpawnDetachedServeResult> {
+  const dataDir = resolve(options.dataDir);
+  const timeoutMs = Math.max(1000, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const spec = options.spawnSpec ?? resolveCurrentCliSpawnSpec();
+  const serveArgs: string[] = ['serve', '--data-dir', dataDir];
+  if (options.port !== undefined) {
+    serveArgs.push('--port', String(options.port));
+  }
+  for (const ws of options.workspaces ?? []) {
+    serveArgs.push('--workspace', resolve(ws));
+  }
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  for (const [k, v] of Object.entries(options.env ?? {})) {
+    if (v === undefined) delete childEnv[k];
+    else childEnv[k] = v;
+  }
+
+  const spawnState: { error: Error | null; exitCode: number | null } = { error: null, exitCode: null };
+  const child = spawn(spec.command, [...spec.prefixArgs, ...serveArgs], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    shell: false,
+    env: childEnv,
+  });
+  const childPid = typeof child.pid === 'number' && Number.isSafeInteger(child.pid) && child.pid > 1 ? child.pid : 0;
+  const childBirth = process.platform !== 'win32' && childPid > 1 ? inspectProcessBirth(childPid).identity : null;
+  child.once('error', (err) => {
+    spawnState.error = err;
+  });
+  child.once('exit', (code) => {
+    spawnState.exitCode = code ?? 1;
+  });
+  child.unref();
+
+  const fetchFn: LoopbackFetchFn = options.fetchFn
+    ? (url, init) => options.fetchFn!(url, init)
+    : directLoopbackHttpFetch;
+  const statePath = join(dataDir, 'console-state.json');
+
+  const checkLiveReady = async (): Promise<SpawnDetachedServeResult | null> => {
+    const stateDoc = readJsonNoSymlink<StandaloneStateFile>(statePath);
+    if (
+      stateDoc?.endpoint &&
+      typeof stateDoc.instance_id === 'string' &&
+      stateDoc.instance_id.length > 0 &&
+      stateDoc.instance_id !== options.previousInstanceId
+    ) {
+      try {
+        const ep = normalizeLoopbackEndpoint(stateDoc.endpoint);
+        const health = await probeStandaloneHealth(ep, fetchFn);
+        if (health.reachable && health.instance_id === stateDoc.instance_id) {
+          return {
+            endpoint: ep,
+            instance_id: stateDoc.instance_id,
+            pid: stateDoc.pid,
+            version: health.version ?? stateDoc.cli_version ?? null,
+            data_dir: dataDir,
+          };
+        }
+      } catch {
+        // Keep waiting until endpoint is ready.
+      }
+    }
+    return null;
+  };
+
+  const isOwnSpawnedWinner = (readyPid: number): boolean => {
+    if (childPid <= 1) return false;
+    if (readyPid === childPid) return true;
+    if (process.platform !== 'win32' && Number.isSafeInteger(readyPid) && readyPid > 1) {
+      try {
+        const readyBirth = inspectProcessBirth(readyPid);
+        if (
+          readyBirth.identity &&
+          (readyBirth.identity.ppid === childPid || readyBirth.identity.pgid === childPid)
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  const adoptWinnerSafely = async (ready: SpawnDetachedServeResult): Promise<SpawnDetachedServeResult> => {
+    if (spawnState.exitCode !== null || isOwnSpawnedWinner(ready.pid)) {
+      return ready;
+    }
+    // A peer console won console.lock while our own detached child is still alive (e.g., delayed start).
+    // Allow a brief grace window for natural lock-loss exit; otherwise terminate & confirm exit BEFORE
+    // returning so a late-arriving non-winner can never resurrect the console after a subsequent `stop`.
+    const naturalExitDeadline = Date.now() + 250;
+    while (Date.now() < naturalExitDeadline) {
+      if (spawnState.exitCode !== null || isOwnSpawnedWinner(ready.pid)) {
+        return ready;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (spawnState.exitCode === null && !isOwnSpawnedWinner(ready.pid)) {
+      const cleaned = await terminateSpawnedStartupChild(child, childPid, childBirth, spawnState);
+      if (!cleaned) {
+        throw new ProtocolError(
+          'PROJECT_UNAVAILABLE',
+          `Concurrent standalone console startup converged on peer PID ${ready.pid}, but cleanup could not be confirmed for losing startup child PID ${childPid}.`,
+          'CONSOLE_START_TIMEOUT_CLEANUP_UNCONFIRMED',
+        );
+      }
+    }
+    return ready;
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (spawnState.error) {
+      throw new ProtocolError('PROJECT_UNAVAILABLE', `Failed to launch standalone console: ${spawnState.error.message}`);
+    }
+    const ready = await checkLiveReady();
+    if (ready) return await adoptWinnerSafely(ready);
+
+    if (spawnState.exitCode !== null) {
+      // If a concurrent autostart launcher won console.lock, wait for that peer console to finish starting
+      // while console.lock remains held by a live peer (or briefly when lock hasn't flushed yet).
+      const lockPath = join(dataDir, 'console.lock');
+      const shortDeadline = Math.min(deadline, Date.now() + 400);
+      const maxPeerDeadline = Math.min(deadline, Date.now() + 6000);
+      while (Date.now() < maxPeerDeadline) {
+        const peerReady = await checkLiveReady();
+        if (peerReady) return peerReady;
+        const peerLock = readJsonNoSymlink<StandaloneLockFile>(lockPath);
+        const peerLockLive = Boolean(
+          peerLock &&
+          peerLock.version === 1 &&
+          typeof peerLock.pid === 'number' &&
+          !isRecordedProcessProvablyDead(peerLock.pid, peerLock.birth_identity),
+        );
+        if (!peerLockLive && Date.now() >= shortDeadline) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new ProtocolError(
+        'PROJECT_UNAVAILABLE',
+        `Standalone console exited early with code ${spawnState.exitCode} while starting.`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  const cleaned = await terminateSpawnedStartupChild(child, childPid, childBirth, spawnState);
+  if (!cleaned) {
+    throw new ProtocolError(
+      'PROJECT_UNAVAILABLE',
+      `Timed out waiting ${timeoutMs}ms for standalone console to start; cleanup could not be confirmed for PID ${childPid}.`,
+      'CONSOLE_START_TIMEOUT_CLEANUP_UNCONFIRMED',
+    );
+  }
+  throw new ProtocolError(
+    'PROJECT_UNAVAILABLE',
+    `Timed out waiting ${timeoutMs}ms for standalone console to start.`,
+    'CONSOLE_START_TIMEOUT',
+  );
+}
+
+export interface RestartStandaloneConsoleOptions {
+  readonly dataDir?: string;
+  readonly port?: number;
+  readonly workspaces?: readonly string[];
+  readonly open?: boolean;
+  readonly noOpen?: boolean;
+  readonly timeoutMs?: number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly spawnSpec?: CliSpawnSpec;
+  readonly spawnFn?: StandaloneSpawnFn;
+  readonly platform?: NodeJS.Platform;
+  readonly fetchFn?: typeof fetch;
+}
+
+export interface RestartStandaloneConsoleResult {
+  readonly ok: true;
+  readonly restarted: boolean;
+  readonly started: boolean;
+  readonly previous_version: string | null;
+  readonly version: string | null;
+  readonly endpoint: string;
+  readonly instance_id: string;
+  readonly pid: number;
+  readonly data_dir: string;
+  readonly opened: boolean;
+}
+
+export async function restartStandaloneConsole(
+  options: RestartStandaloneConsoleOptions = {},
+): Promise<RestartStandaloneConsoleResult> {
+  const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
+  const statePath = join(dataDir, 'console-state.json');
+  assertNotSymlink(statePath);
+  const priorState = readJsonNoSymlink<StandaloneStateFile>(statePath);
+  const previousPort = priorState?.endpoint ? extractLoopbackPort(priorState.endpoint) : undefined;
+  let effectivePort = options.port !== undefined ? options.port : previousPort;
+
+  // If the caller explicitly asked to move to a different non-zero port, verify it is free BEFORE
+  // stopping the currently healthy console so a port conflict never leaves the console stopped.
+  if (
+    options.port !== undefined &&
+    options.port > 0 &&
+    options.port !== previousPort &&
+    !options.fetchFn
+  ) {
+    const bindable = await probeLoopbackPortBindable(options.port);
+    if (!bindable) {
+      throw new ProtocolError(
+        'CONFLICT',
+        `Target port 127.0.0.1:${options.port} is already in use; keeping existing standalone console running.`,
+        'PORT_IN_USE',
+      );
+    }
+  }
+
+  const stopRes = await stopStandaloneConsole({
+    dataDir,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+  });
+
+  if (
+    !stopRes.stopped &&
+    options.port === undefined &&
+    effectivePort !== undefined &&
+    effectivePort > 0 &&
+    !options.fetchFn
+  ) {
+    const bindable = await probeLoopbackPortBindable(effectivePort);
+    if (!bindable) {
+      effectivePort = undefined;
+    }
+  }
+
+  const started = await spawnDetachedStandaloneServe({
+    dataDir,
+    ...(effectivePort !== undefined ? { port: effectivePort } : {}),
+    ...(options.workspaces ? { workspaces: options.workspaces } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    previousInstanceId: stopRes.instance_id,
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.spawnSpec ? { spawnSpec: options.spawnSpec } : {}),
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+  });
+
+  let opened = false;
+  if (options.open) {
+    const openRes = await openStandaloneConsole({
+      dataDir,
+      endpoint: started.endpoint,
+      ...(options.noOpen !== undefined ? { noOpen: options.noOpen } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.spawnFn ? { spawnFn: options.spawnFn } : {}),
+      ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    });
+    opened = openRes.opened;
+  }
+
+  return {
+    ok: true,
+    restarted: stopRes.stopped,
+    started: true,
+    previous_version: stopRes.running_version,
+    version: started.version,
+    endpoint: started.endpoint,
+    instance_id: started.instance_id,
+    pid: started.pid,
+    data_dir: dataDir,
+    opened,
+  };
+}
+
+export interface OpenStandaloneConsoleOptions {
+  readonly dataDir?: string;
+  readonly endpoint?: string;
+  readonly noOpen?: boolean;
+  readonly autostart?: boolean;
+  readonly autostartPort?: number;
+  readonly autostartTimeoutMs?: number;
+  readonly spawnSpec?: CliSpawnSpec;
+  readonly fetchFn?: typeof fetch;
+  readonly spawnFn?: StandaloneSpawnFn;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface OpenStandaloneConsoleResult {
+  readonly ok: true;
+  readonly endpoint: string;
+  readonly opened: boolean;
+  readonly expires_at: string;
+  readonly delegated_scopes_count: number;
+  readonly auto_started?: boolean;
+  readonly running_version?: string | null;
+  readonly version_mismatch?: boolean;
+}
+
+export async function openStandaloneConsole(
+  options: OpenStandaloneConsoleOptions = {},
+): Promise<OpenStandaloneConsoleResult> {
+  const dataDir = resolve(options.dataDir ?? defaultStandaloneDataDir(options.env));
+  const fetchFn: LoopbackFetchFn = options.fetchFn
+    ? (url, init) => options.fetchFn!(url, init)
+    : directLoopbackHttpFetch;
+
+  let endpoint = options.endpoint?.trim();
+  let expectedInstanceId: string | null = null;
+  let stateVersionHint: string | null = null;
+  let autoStarted = false;
+
+  if (!endpoint) {
+    const statePath = join(dataDir, 'console-state.json');
+    assertNotSymlink(statePath);
+    let stateDoc = readJsonNoSymlink<StandaloneStateFile>(statePath);
+
+    let needsStart = !stateDoc?.endpoint;
+    let previousStaleInstanceId: string | null = null;
+    if (!needsStart && stateDoc?.endpoint && options.autostart) {
+      const lockDoc = readJsonNoSymlink<StandaloneLockFile>(join(dataDir, 'console.lock'));
+      const expectedId =
+        typeof stateDoc.instance_id === 'string' && stateDoc.instance_id.length > 0 ? stateDoc.instance_id : null;
+      const matchingLock =
+        lockDoc && lockDoc.instance_id === expectedId && lockDoc.pid === stateDoc.pid
+          ? lockDoc
+          : null;
+      try {
+        const candidateEp = normalizeLoopbackEndpoint(stateDoc.endpoint);
+        const health = await probeStandaloneHealth(candidateEp, fetchFn);
+        if (!health.reachable || (expectedId !== null && health.instance_id !== expectedId)) {
+          if (
+            isStaleByLivenessOrLegacyRefusal({
+              pid: stateDoc.pid,
+              birthIdentity: stateDoc.birth_identity,
+              fallbackBirthIdentity: matchingLock?.birth_identity,
+              birthIdentityState: stateDoc.birth_identity_state,
+              fallbackBirthIdentityState: matchingLock?.birth_identity_state,
+              connectionRefused: health.connection_refused,
+              allowLegacyRefusalFallback: !options.fetchFn,
+            })
+          ) {
+            needsStart = true;
+            previousStaleInstanceId = expectedId;
+          }
+        }
+      } catch {
+        if (
+          isStaleByLivenessOrLegacyRefusal({
+            pid: stateDoc.pid,
+            birthIdentity: stateDoc.birth_identity,
+            fallbackBirthIdentity: matchingLock?.birth_identity,
+            birthIdentityState: stateDoc.birth_identity_state,
+            fallbackBirthIdentityState: matchingLock?.birth_identity_state,
+            connectionRefused: false,
+            allowLegacyRefusalFallback: false,
+          })
+        ) {
+          needsStart = true;
+          previousStaleInstanceId = expectedId;
+        }
+      }
+    }
+
+    if (needsStart && options.autostart) {
+      const started = await spawnDetachedStandaloneServe({
+        dataDir,
+        ...(options.autostartPort !== undefined ? { port: options.autostartPort } : {}),
+        ...(options.autostartTimeoutMs !== undefined ? { timeoutMs: options.autostartTimeoutMs } : {}),
+        ...(previousStaleInstanceId ? { previousInstanceId: previousStaleInstanceId } : {}),
+        ...(options.env ? { env: options.env } : {}),
+        ...(options.spawnSpec ? { spawnSpec: options.spawnSpec } : {}),
+        ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+      });
+      autoStarted = true;
+      endpoint = started.endpoint;
+      expectedInstanceId = started.instance_id;
+      stateVersionHint = started.version;
+    } else {
+      if (!stateDoc?.endpoint) {
+        throw new ProtocolError(
+          'PROJECT_UNAVAILABLE',
+          'Standalone Milestone Flow console is not running. Start it with "milestone-flow serve" (or pass --autostart).',
+        );
+      }
+      endpoint = stateDoc.endpoint;
+      expectedInstanceId =
+        typeof stateDoc.instance_id === 'string' && stateDoc.instance_id.length > 0 ? stateDoc.instance_id : null;
+      stateVersionHint = typeof stateDoc.cli_version === 'string' ? stateDoc.cli_version : null;
+    }
+  }
+
+  endpoint = normalizeLoopbackEndpoint(endpoint);
+  const controlTokens = readSortedControlTokens(dataDir);
+
+  let pairData: { url: string; expires_at: string; delegated_scopes?: unknown[] } | null = null;
+  let lastStatus = 0;
+  let serverProofVerified = false;
+  for (const ctrlToken of controlTokens) {
+    // Cryptographically prove the target loopback endpoint holds our control secret BEFORE sending Bearer token.
+    const verified = await verifyStandaloneControlProof(endpoint, [ctrlToken], expectedInstanceId, fetchFn);
+    if (!verified) continue;
     serverProofVerified = true;
 
     const res = await fetchFn(`${endpoint}/api/v1/host/ui-pairing-code`, {
@@ -1339,6 +2474,13 @@ export async function openStandaloneConsole(
     throw new ProtocolError('FORBIDDEN', `Failed to issue console pairing URL (HTTP ${lastStatus || 403}).`);
   }
 
+  let runningVersion = stateVersionHint;
+  if (!runningVersion) {
+    const h = await probeStandaloneHealth(endpoint, fetchFn);
+    runningVersion = h.version;
+  }
+  const versionMismatch = Boolean(runningVersion && runningVersion !== MILESTONE_FLOW_CLI_VERSION);
+
   let opened = false;
   if (!options.noOpen) {
     const launched = launchBrowserPairingUrlZeroArgv(pairData.url, {
@@ -1358,6 +2500,9 @@ export async function openStandaloneConsole(
     opened,
     expires_at: pairData.expires_at,
     delegated_scopes_count: Array.isArray(pairData.delegated_scopes) ? pairData.delegated_scopes.length : 0,
+    ...(autoStarted ? { auto_started: true } : {}),
+    ...(runningVersion !== null ? { running_version: runningVersion } : {}),
+    ...(versionMismatch ? { version_mismatch: true } : {}),
   };
 }
 
@@ -1365,8 +2510,8 @@ function shSingleQuote(val: string): string {
   return `'${val.replaceAll("'", "'\\''")}'`;
 }
 
-function cmdDoubleQuoteArg(val: string): string {
-  return `"${val.replaceAll('"', '').replaceAll('%', '%%')}"`;
+function escapeCmdSetValue(val: string): string {
+  return val.replaceAll('%', '%%');
 }
 
 function desktopExecQuoteArg(val: string): string {
@@ -1393,6 +2538,7 @@ export interface InstallStandaloneLauncherOptions {
   readonly apply?: boolean;
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly runtimeInfo?: CliRuntimeInfo;
 }
 
 export interface InstallStandaloneLauncherResult {
@@ -1411,9 +2557,29 @@ export function installStandaloneDesktopLauncher(
   const env = options.env ?? process.env;
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   const mfHome = resolve(defaultMilestoneFlowHome(env).trim());
-  const binPath = resolve(
-    options.binPath ?? join(mfHome, 'bin', plat === 'win32' ? 'milestone-flow.exe' : 'milestone-flow'),
-  );
+
+  let resolvedBin: string;
+  if (options.binPath !== undefined) {
+    resolvedBin = resolve(options.binPath);
+  } else {
+    const runtimeInfo = options.runtimeInfo ?? detectCliRuntimeInfo({ platform: plat });
+    if (runtimeInfo.is_ephemeral_npx) {
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        "Refusing to install desktop launcher pointing to an ephemeral npx cache path. Run 'npm install -g milestone-flow' first or pass --bin <stable-path>.",
+      );
+    }
+    const autoBin =
+      plat === process.platform &&
+      (runtimeInfo.channel === 'npm' || runtimeInfo.channel === 'binary') &&
+      runtimeInfo.stable_cli_bin !== null
+        ? runtimeInfo.stable_cli_bin
+        : null;
+    resolvedBin = resolve(
+      autoBin ?? join(mfHome, 'bin', plat === 'win32' ? 'milestone-flow.exe' : 'milestone-flow'),
+    );
+  }
+  const binPath = resolvedBin;
   const dataDir = options.dataDir ? resolve(options.dataDir) : null;
   const apply = options.apply === true;
 
@@ -1466,9 +2632,16 @@ export function installStandaloneDesktopLauncher(
 </dict>
 </plist>
 `;
+      const extraPathDirs: string[] = [dirname(binPath)];
+      const execDir = dirname(process.execPath);
+      if (execDir && !extraPathDirs.includes(execDir)) {
+        extraPathDirs.push(execDir);
+      }
+      const pathExport = `export PATH=${shSingleQuote(extraPathDirs.join(':'))}:"$PATH"`;
       const launcherScript = `#!/bin/sh
 set -u
-ERR_OUTPUT=$(${shSingleQuote(binPath)} open${dataArg} 2>&1 >/dev/null)
+${pathExport}
+ERR_OUTPUT=$(${shSingleQuote(binPath)} open --autostart${dataArg} 2>&1 >/dev/null)
 STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
   SAFE_MSG=$(printf '%s' "$ERR_OUTPUT" | head -c 400 | tr '\\r\\n' '  ')
@@ -1498,6 +2671,11 @@ exit 0
   }
 
   if (plat === 'win32') {
+    for (const val of [binPath, options.appDir ?? '', dataDir ?? '']) {
+      if (val.includes('"')) {
+        throw new ProtocolError('INVALID_ARGUMENT', 'Windows launcher path must not contain double-quote characters.');
+      }
+    }
     const baseDir = resolve(options.appDir ?? join(env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local'), 'MilestoneFlow'));
     const cmdPath = join(baseDir, 'Milestone Flow.cmd');
     assertNoDanglingSymlinkAncestors(cmdPath);
@@ -1506,8 +2684,28 @@ exit 0
     if (apply) {
       mkdirSync(baseDir, { recursive: true, mode: 0o755 });
       assertNotSymlink(baseDir);
-      const dataArg = dataDir ? ` --data-dir ${cmdDoubleQuoteArg(dataDir)}` : '';
-      const cmdScript = `@echo off\r\nchcp 65001 >nul\r\n${cmdDoubleQuoteArg(binPath)} open${dataArg}\r\nif errorlevel 1 pause\r\n`;
+      const lowerBin = binPath.toLowerCase();
+      const isBatchBin = lowerBin.endsWith('.cmd') || lowerBin.endsWith('.bat');
+      const lines: string[] = [
+        '@echo off',
+        'setlocal DisableDelayedExpansion',
+        'chcp 65001 >nul',
+        `set "MF_BIN=${escapeCmdSetValue(binPath)}"`,
+      ];
+      if (dataDir) {
+        lines.push(`set "MF_DATA=${escapeCmdSetValue(dataDir)}"`);
+      }
+      // Inside `call`, `%%MF_BIN%%` becomes `%MF_BIN%` on pass 1 and expands ONCE to the literal value on pass 2
+      // (preventing double expansion of literal `%TEMP%`, `^`, `&`, or `!` inside the path).
+      if (isBatchBin) {
+        const dataArg = dataDir ? ' --data-dir "%%MF_DATA%%"' : '';
+        lines.push(`call "%%MF_BIN%%" open --autostart${dataArg}`);
+      } else {
+        const dataArg = dataDir ? ' --data-dir "%MF_DATA%"' : '';
+        lines.push(`"%MF_BIN%" open --autostart${dataArg}`);
+      }
+      lines.push('if errorlevel 1 pause');
+      const cmdScript = `${lines.join('\r\n')}\r\n`;
       writeFileNoFollowDirect(cmdPath, cmdScript, 0o755);
     }
     return {
@@ -1533,7 +2731,7 @@ exit 0
 Type=Application
 Name=Milestone Flow
 Comment=Local-first AI-native SDLC console
-Exec=${desktopExecQuoteArg(binPath)} open${dataArg}
+Exec=${desktopExecQuoteArg(binPath)} open --autostart${dataArg}
 Terminal=false
 Categories=Development;
 `;

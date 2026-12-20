@@ -48,6 +48,7 @@ import {
 } from "../mcp/config.ts";
 import { atomicWriteFile, writeBackupFile } from "./fs-write.ts";
 import { mergeHostConfig, removeHostConfig } from "./host-config.ts";
+import { detectCliRuntimeInfo, type CliRuntimeInfo } from "./install-channel.ts";
 import {
   agyStateDirPath,
   auditLogFilePath,
@@ -78,6 +79,7 @@ export interface InstallCommandInput {
   readonly forbiddenRoots?: readonly string[];
   readonly now?: () => number;
   readonly platform?: string;
+  readonly runtimeInfo?: CliRuntimeInfo;
 }
 
 export interface InstallMcpCommandInput {
@@ -89,6 +91,7 @@ export interface InstallMcpCommandInput {
   readonly forbiddenRoots?: readonly string[];
   readonly now?: () => number;
   readonly platform?: string;
+  readonly runtimeInfo?: CliRuntimeInfo;
 }
 
 export interface UninstallCommandInput {
@@ -680,10 +683,30 @@ export function runInstallMcpCommand(input: InstallMcpCommandInput): CliCommandO
   }
 
   // 4. bin_invalid (no shell quotability check because MCP config does not pass through a shell)
-  const binPath =
-    input.bin !== undefined
-      ? input.bin
-      : defaultBinaryFilePath(mfHome, effectivePlatform);
+  let binPath: string;
+  if (input.bin !== undefined) {
+    binPath = input.bin;
+  } else {
+    const runtimeInfo = input.runtimeInfo ?? detectCliRuntimeInfo({ platform: effectivePlatform });
+    if (runtimeInfo.is_ephemeral_npx) {
+      return jsonOut(
+        {
+          action: "install",
+          error: "ephemeral_npx_bin",
+          hint: "Install globally with 'npm install -g milestone-flow' or pass --bin <stable-path>.",
+        },
+        2,
+        "milestone-flow install: ephemeral_npx_bin (refusing to persist temporary npx cache path; run 'npm install -g milestone-flow' or pass --bin <path>)\n",
+      );
+    }
+    const autoBin =
+      effectivePlatform === process.platform &&
+      (runtimeInfo.channel === "npm" || runtimeInfo.channel === "binary") &&
+      runtimeInfo.stable_cli_bin !== null
+        ? runtimeInfo.stable_cli_bin
+        : null;
+    binPath = autoBin ?? defaultBinaryFilePath(mfHome, effectivePlatform);
+  }
   if (!isNonEmptyAbsolutePath(binPath)) {
     return failAction("install", "bin_invalid");
   }
@@ -902,7 +925,29 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
   }
 
   // 5. bin_invalid
-  const binPath = input.bin !== undefined ? input.bin : defaultBinaryFilePath(mfHome);
+  let binPath: string;
+  if (input.bin !== undefined) {
+    binPath = input.bin;
+  } else {
+    const runtimeInfo = input.runtimeInfo ?? detectCliRuntimeInfo({ platform: process.platform });
+    if (runtimeInfo.is_ephemeral_npx) {
+      return jsonOut(
+        {
+          action: "install",
+          error: "ephemeral_npx_bin",
+          hint: "Install globally with 'npm install -g milestone-flow' or pass --bin <stable-path>.",
+        },
+        2,
+        "milestone-flow install: ephemeral_npx_bin (refusing to persist temporary npx cache path; run 'npm install -g milestone-flow' or pass --bin <path>)\n",
+      );
+    }
+    const autoBin =
+      (runtimeInfo.channel === "npm" || runtimeInfo.channel === "binary") &&
+      runtimeInfo.stable_cli_bin !== null
+        ? runtimeInfo.stable_cli_bin
+        : null;
+    binPath = autoBin ?? defaultBinaryFilePath(mfHome);
+  }
   if (!isNonEmptyAbsolutePath(binPath)) {
     return failAction("install", "bin_invalid");
   }

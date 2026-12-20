@@ -29,13 +29,30 @@
 
 ## 安装与安全配置
 
-### 1. 获取单文件二进制（或源码直跑）
+### 1. 通过 npm 安装、下载单文件二进制或源码直跑
 
-下载对应平台的单文件二进制并放到 `~/.milestone-flow/bin/milestone-flow`（Windows 为 `%USERPROFILE%\.milestone-flow\bin\milestone-flow.exe`，macOS/Linux 执行 `chmod +x`），或直接用 **Bun ≥ 1.3.14** / **Node.js ≥ 22.18**（推荐 Node 24 LTS）运行源码：
+推荐使用 npm 全局安装（需 **Node.js ≥ 22.18** 或 **Bun ≥ 1.3.14**，零原生编译依赖、零 `postinstall` 脚本）：
 
 ```sh
+npm install -g milestone-flow
 milestone-flow --version
 ```
+
+也可以临时体验控制台（注意：持久化 `install` 与 `install-launcher` 会拒绝写入临时 `npx` 缓存路径，需全局安装或显式传 `--bin`）：
+
+```sh
+npx milestone-flow serve --open
+```
+
+升级已有 npm 安装（先停服再升级重启，避免 Windows 文件锁或后台残留旧版本）：
+
+```sh
+milestone-flow stop
+npm install -g milestone-flow@latest
+milestone-flow restart
+```
+
+或从 GitHub Releases 下载零运行时依赖的单文件二进制放到 `~/.milestone-flow/bin/milestone-flow`（Windows 为 `%USERPROFILE%\.milestone-flow\bin\milestone-flow.exe`，macOS/Linux 执行 `chmod +x`），也可直接用 **Bun ≥ 1.3.14** / **Node.js ≥ 22.18**（推荐 Node 24 LTS）运行源码。
 
 ### 2. 先空跑确认计划，再加 `--apply` 写入
 
@@ -117,18 +134,24 @@ milestone-flow revoke --workspace /绝对路径/项目目录 --principal owner:l
 - **冻结快照与多平台隔离检查**：`review --pass --apply` 在从内存冻结字节物化的临时只读快照中执行卡片与包检查（含纯内存 POSIX 符号链接链校验）。macOS 默认使用 **Seatbelt**（`/usr/bin/sandbox-exec`、`network_policy: "none"`）；Linux（Docker/Podman）、Windows（WSL2 Docker/Podman）或显式指定时的 macOS 通过 `plan.check_runtime.container_image` 或 `--check-image <repo>@sha256:...` 在加固无特权容器（UID `65534`、`--pull=never`、`--network=none`、`--read-only`、`.milestone-flow` tmpfs 掩蔽、`noexec` `/tmp`，单次容器检查超时上限夹紧为 300 秒）中执行。绝不提供无沙箱回退；未配置镜像摘要的 Linux/Windows 审核将 fail-closed 返回 `check_isolation_unavailable`。
 - **不可变模式与跨库对账**：工作区模式登记于用户级占用库（`~/.milestone-flow/control-occupancy/occupancy.sqlite`），与后台服务严格互斥；跨库预算结算由 `manual_settlement_journal` 持久化并可由 `mf_recover` 对账恢复。详见 [ADR 005](docs/adr/005-manual-mode-and-human-review-boundaries.md)。
 
-### 5. 独立本地多项目 Web UI 控制台（`serve` / `open` / `install-launcher`）
+### 5. 独立本地多项目 Web UI 控制台（`serve` / `open` / `status` / `stop` / `restart` / `upgrade` / `install-launcher`）
 
-跨 macOS、Linux、Windows 启动零原生依赖的本机回环控制台（基于内置 `node:http` 与内置 SQLite，无需额外运行库）：
+跨 macOS、Linux、Windows 启动并管理零原生依赖的本机回环控制台（基于内置 `node:http` 与内置 SQLite，无需额外运行库）：
 
 ```sh
 # 1. 启动独立控制台（默认仅绑定 127.0.0.1:55556；加 --open 启动后自动免粘贴配对打开）
 milestone-flow serve --workspace /绝对路径/项目目录 --open
 
-# 2. 随时重新打开 Web UI（免粘贴自动配对，命令行参数不暴露配对码）
-milestone-flow open
+# 2. 随时重新打开 Web UI（免粘贴自动配对；加 --autostart 在未启动时自动后台拉起服务）
+milestone-flow open --autostart
 
-# 3. 可选：安装桌面快捷启动器（双击调用 `milestone-flow open`，需先运行 `milestone-flow serve`；可用 `--app-dir` 指定自定义路径；默认空跑预览）
+# 3. 查看运行状态与版本漂移、优雅停服、升级后重启或查看对应渠道升级指引
+milestone-flow status
+milestone-flow stop
+milestone-flow restart --open
+milestone-flow upgrade
+
+# 4. 可选：安装一键桌面启动器（双击自动执行 `milestone-flow open --autostart`，未运行则自动拉起服务；可用 `--app-dir` 自定义路径；默认空跑预览）
 milestone-flow install-launcher
 milestone-flow install-launcher --apply
 ```
@@ -174,7 +197,7 @@ milestone-flow uninstall --host claude-code --workspace /绝对路径/项目目�
 - **Windows 不支持钩子与 WSL2 Docker 权限前提**：Windows 钩子安装会直接拒装并返回 `hooks_unsupported_on_windows`，请改用 `milestone-flow install --host mcp` 与 `milestone-flow doctor --host mcp --workspace <目录>`。Windows 上的手动模式容器审核通过 WSL2 Docker/Podman 桥接（可选 `--wsl-distro`）执行，请确保默认 WSL2 用户具备容器守护进程套接字访问权限（如加入 `docker` 组）；物理 Windows 11 + WSL2 Docker 端到端审核（纯 Node 与编译 `windows-x64.exe` 单文件，落库 `isolation_mode: "wsl2_docker"`）已完成真机实测。
 - **AGY 钩子配置位于工作区内**：AGY 仅读取 `<工作区>/.agents/hooks.json`，处于模型可写目录内。
 - **无沙箱宿主风险**：在未启用容器/沙箱隔离的宿主中，模型仍可能直接修改工作区文件（`mf_get_presentation` 会在验收前通过防 TOCTOU 摘要校验拦截漂移）。
-- **公开包与单文件二进制覆盖范围**：本公开仓库与编译出的 `milestone-flow` 单文件二进制均覆盖统一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`/`serve`/`open`/`install-launcher`）、独立本地多项目 Web UI 控制台、三端薄钩子、手动模式人工审核/验收、跨平台多 CLI 审核方言、渐进式架构设计模板、本地 `stdio` MCP 服务与容器隔离模块。
+- **公开包与单文件二进制覆盖范围**：本公开仓库（含 npm 发行包）与编译出的 `milestone-flow` 单文件二进制均覆盖统一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`/`serve`/`open`/`status`/`stop`/`restart`/`upgrade`/`install-launcher`）、独立本地多项目 Web UI 控制台、三端薄钩子、手动模式人工审核/验收、跨平台多 CLI 审核方言、渐进式架构设计模板、本地 `stdio` MCP 服务与容器隔离模块。
 - **手动模式检查隔离平台范围**：`milestone-flow review --pass --apply` 在 macOS 默认走 Seatbelt（`/usr/bin/sandbox-exec`、`network_policy: "none"`）；在 Linux（Docker/Podman）与 Windows（WSL2 Docker/Podman）上要求显式配置本地已预拉取的 `@sha256:` 固定摘要镜像（`plan.check_runtime.container_image` 或 `--check-image`，强制 `--pull=never`），未配置时 fail-closed 返回 `check_isolation_unavailable`。Linux Docker 与物理 Windows 11 + WSL2 Docker 均已完成真实容器端到端实测。
 - **macOS 未公证内测包**：早期公测二进制未经 Apple Developer ID 签名公证；运行前请核对 `SHA256SUMS`，推荐本地源码构建或仅对已核验目录执行 `xattr -dr com.apple.quarantine <目录>`，切勿关闭 SIP 或全局 Gatekeeper。
 
@@ -186,6 +209,7 @@ milestone-flow uninstall --host claude-code --workspace /绝对路径/项目目�
 npm ci
 npm run typecheck
 npm run verify:export
+npm run build:npm
 npm run test:node
 npm test
 

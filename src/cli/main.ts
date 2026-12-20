@@ -35,7 +35,11 @@ import { runPlanValidateCommand } from "./plan-validate.ts";
 import {
   runInstallLauncherCliCommand,
   runOpenCliCommand,
+  runRestartCliCommand,
   runServeCliProcess,
+  runStatusCliCommand,
+  runStopCliCommand,
+  runUpgradeCliCommand,
 } from "./serve.ts";
 import {
   DEFAULT_AGY_STATE_MAX_AGE_DAYS,
@@ -78,7 +82,11 @@ const USAGE_TEXT = [
   "  review --workspace <W> --principal <P> [--card <C>] [--request-id <R>] (--pass [--check-image <repo@sha256:...>] [--check-runtime <docker|podman>] [--wsl-distro <D>] | --changes <text>) [--apply]",
   "  accept --workspace <W> --principal <P> [--challenge-id <id>] (--accept | --changes <text> --reopen <c1,c2>) [--apply]",
   "  serve [--port <N>] [--data-dir <D>] [--workspace <W> ...] [--open]",
-  "  open [--data-dir <D>] [--endpoint <URL>] [--no-open]",
+  "  open [--data-dir <D>] [--endpoint <URL>] [--no-open] [--autostart]",
+  "  status [--data-dir <D>]",
+  "  stop [--data-dir <D>] [--timeout-ms <N>]",
+  "  restart [--port <N>] [--data-dir <D>] [--workspace <W> ...] [--open]",
+  "  upgrade [--data-dir <D>]",
   "  install-launcher [--app-dir <D>] [--bin <B>] [--data-dir <D>] [--apply]",
 ].join("\n") + "\n";
 
@@ -540,6 +548,36 @@ export async function runMilestoneFlowCliAsync(
 
   if (cmd === "open") {
     return await runOpenCliCommand({
+      args: rest,
+      env: input.env,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    });
+  }
+
+  if (cmd === "status") {
+    return await runStatusCliCommand({
+      args: rest,
+      env: input.env,
+    });
+  }
+
+  if (cmd === "stop") {
+    return await runStopCliCommand({
+      args: rest,
+      env: input.env,
+    });
+  }
+
+  if (cmd === "restart") {
+    return await runRestartCliCommand({
+      args: rest,
+      env: input.env,
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+    });
+  }
+
+  if (cmd === "upgrade") {
+    return await runUpgradeCliCommand({
       args: rest,
       env: input.env,
       ...(input.platform !== undefined ? { platform: input.platform } : {}),

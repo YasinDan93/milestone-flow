@@ -119,6 +119,13 @@ function readBootId(): string | null {
   }
 }
 
+export function inspectProcessBirthViaPs(pid: number): ProcessBirthInspection {
+  if (!Number.isSafeInteger(pid) || pid <= 1) {
+    return { identity: null, absent: false, unverified: true };
+  }
+  return inspectViaPs(pid);
+}
+
 function inspectViaPs(pid: number): ProcessBirthInspection {
   const bootId = readBootId();
   if (!bootId) return { identity: null, absent: false, unverified: true };
@@ -500,6 +507,15 @@ export function isPersistedOwnerPotentiallyAlive(
   if (observed.boot_id.toLowerCase() !== saved.boot_id.toLowerCase()) return false;
   if (observed.source === saved.source) {
     return matchesPersistedProcessIdentity(observed, saved);
+  }
+  if (/^[0-9]+$/.test(observed.start_sec) && /^[0-9]+$/.test(saved.start_sec)) {
+    const obsSec = BigInt(observed.start_sec);
+    const savedSec = BigInt(saved.start_sec);
+    const diff = obsSec >= savedSec ? obsSec - savedSec : savedSec - obsSec;
+    // Across distinct OS inspection sources (e.g. attempt_supervisor vs ps_lstart or linux_proc_stat
+    // vs ps_lstart), the same process's start_sec agrees within <=1-2s. A gap >5s proves PID reuse
+    // while keeping close timings conservatively fail-closed.
+    if (diff > 5n) return false;
   }
   return true;
 }

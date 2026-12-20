@@ -182,6 +182,25 @@ jobs:
         if: matrix.node-version == '24'
         run: npm run build
 
+      - name: Verify npm package build, pack, and isolated install
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build:npm
+          PACK_DIR="${RUNNER_TEMP}/mf-npm-pack-${{ matrix.node-version }}"
+          rm -rf "$PACK_DIR"
+          mkdir -p "$PACK_DIR"
+          TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1 | tr -d '\r')"
+          INSTALL_DIR="${PACK_DIR}/installed"
+          mkdir -p "$INSTALL_DIR"
+          npm install --prefix "$INSTALL_DIR" --offline --no-audit --no-fund "${PACK_DIR}/${TGZ}" || npm install --prefix "$INSTALL_DIR" --no-audit --no-fund "${PACK_DIR}/${TGZ}"
+          BIN_PATH="${INSTALL_DIR}/node_modules/.bin/milestone-flow"
+          VER_OUT="$("$BIN_PATH" --version)"
+          printf '%s\n' "$VER_OUT"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          test "$(printf '%s\n' "$VER_OUT" | head -n 1 | tr -d '\r')" = "milestone-flow ${PKG_VER}"
+          rm -rf "$PACK_DIR" dist
+
   windows-smoke:
     name: Windows Smoke (Node ${{ matrix.node-version }})
     runs-on: windows-latest
@@ -294,3 +313,21 @@ jobs:
       - name: Build single-file windows-x64 binary
         if: matrix.node-version == '24'
         run: npm run build
+
+      - name: Verify npm package build, pack, and isolated install (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build:npm
+          PACK_DIR="${RUNNER_TEMP}/mf-npm-pack-win-${{ matrix.node-version }}"
+          rm -rf "$PACK_DIR"
+          mkdir -p "$PACK_DIR"
+          TGZ="$(npm pack --pack-destination "$PACK_DIR" | tail -n 1 | tr -d '\r')"
+          INSTALL_DIR="${PACK_DIR}/installed"
+          mkdir -p "$INSTALL_DIR"
+          npm install --prefix "$INSTALL_DIR" --no-audit --no-fund "${PACK_DIR}/${TGZ}"
+          VER_OUT="$(node "${INSTALL_DIR}/node_modules/milestone-flow/bin/milestone-flow.mjs" --version)"
+          printf '%s\n' "$VER_OUT"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          test "$(printf '%s\n' "$VER_OUT" | head -n 1 | tr -d '\r')" = "milestone-flow ${PKG_VER}"
+          rm -rf "$PACK_DIR" dist

@@ -1,12 +1,44 @@
 {
   "name": "milestone-flow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Local-first high-reliability AI-native SDLC execution runtime, standalone Web UI console, host hooks, and stdio MCP server",
-  "bin": {
-    "milestone-flow": "src/cli/main.ts"
+  "author": "Yasin Dan",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YasinDan93/milestone-flow.git"
   },
+  "homepage": "https://github.com/YasinDan93/milestone-flow#readme",
+  "bugs": {
+    "url": "https://github.com/YasinDan93/milestone-flow/issues"
+  },
+  "keywords": [
+    "milestone-flow",
+    "ai-coding",
+    "sdlc",
+    "mcp",
+    "claude-code",
+    "codex",
+    "workflow",
+    "code-review",
+    "sqlite"
+  ],
+  "bin": {
+    "milestone-flow": "bin/milestone-flow.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "templates/",
+    "README.md",
+    "README.zh-CN.md",
+    "README.zh-TW.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD-PARTY-LICENSES.md",
+    "CHANGELOG.md"
+  ],
   "engines": {
     "bun": ">=1.3.14",
     "node": ">=22.18"
@@ -16,6 +48,8 @@
     "test": "bun test test/conformance test/acceptance",
     "test:node": "node --test test/conformance/cli-qualification-core.test.mjs test/acceptance/m2-core-mcp-tools.test.mjs test/acceptance/m2-host-thin-hooks.test.mjs test/acceptance/m2-stdio-mcp-server.test.mjs test/acceptance/m2-mcp-formal-wiring.test.mjs test/acceptance/m2-unified-cli-ops.test.mjs test/acceptance/m2-oss-release.test.mjs test/acceptance/m2-container-isolation.test.mjs test/acceptance/m2-plan-validate.test.mjs test/acceptance/m2-manual-container-review.test.mjs test/acceptance/m2-standalone-console.test.mjs",
     "build": "bun src/release/build.ts --out-tmp --targets host",
+    "build:npm": "node src/release/build-npm.ts",
+    "prepack": "node src/release/build-npm.ts",
     "leak-scan": "node src/release/export.ts --verify",
     "verify:export": "node src/release/export.ts --verify"
   },

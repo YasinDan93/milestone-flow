@@ -2,6 +2,29 @@
 
 All notable changes to **Milestone Flow** are documented in this file.
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **Official npm Package Distribution (`npm install -g milestone-flow` / `npx milestone-flow`)**:
+  - Added pure ESM npm compilation (`npm run build:npm` / `prepack` via TypeScript `rewriteRelativeImportExtensions`, emitting `dist/` + `#!/usr/bin/env node` `bin/milestone-flow.mjs`) with a strict `"files"` whitelist and zero `postinstall` scripts, running natively inside `node_modules` on Node.js `>=22.18` and Bun `>=1.3.14` across macOS, Linux, and Windows.
+  - Added installation channel detection (`binary` / `npm` / `npx` / `source`) so `install --host mcp` and `install-launcher` automatically resolve stable global npm shims on disk while refusing to persist ephemeral `_npx` / `bunx` / `pnpm dlx` / `yarn dlx` cache paths unless `--bin` is explicitly provided.
+- **Upgrade & Service Lifecycle Commands (`status`, `stop`, `restart`, `upgrade`)**:
+  - `milestone-flow status` inspects live `/api/v1/health` and `console-state.json` over direct loopback TCP (bypassing `HTTP_PROXY`/`ALL_PROXY`), reporting `cli_version`, `running_version`, `install_channel`, and `version_mismatch`.
+  - `milestone-flow stop` verifies server identity via zero-secret HMAC-SHA256 `/api/v1/host/server-proof` before calling authenticated `POST /api/v1/host/shutdown` on `v0.4.0+` instances (with HMAC-verified `SIGTERM` fallback for `v0.3.0` instances on macOS/Linux, and explicit PID manual-stop guidance on Windows for pre-`0.4.0` instances) and waiting for `console.lock` release.
+  - `milestone-flow restart` preserves the running console's non-default port (pre-checking any explicitly requested new port before stopping), cleanly stops the previous instance, spawns the updated CLI in the background with bounded startup-timeout cleanup, waits for readiness, and optionally opens the browser (`--open`).
+  - `milestone-flow upgrade` outputs exact channel-specific upgrade commands and live version-drift diagnostics without silently mutating installed binaries.
+- **One-Click Auto-Start Desktop Launchers & Web UI Version Badge**:
+  - Added `milestone-flow open --autostart` (with concurrent double-click race adoption and PID-reuse crash recovery via `birth_identity` + unreachable loopback reclamation), wired into macOS `.app`, Linux `.desktop`, and Windows `.cmd` desktop launchers so double-clicking automatically starts the background console when stopped before opening the browser.
+  - Web UI header now displays the live console version and installation channel badge (`v0.4.0 · npm` / `binary`).
+
+### Improved
+- **Windows & macOS Launcher Hardening**:
+  - macOS `.app` launcher prepends the CLI and Node runtime directories to `PATH` so global npm installs (`Homebrew` / `nvm` / `fnm`) launch reliably from Finder and Spotlight.
+  - Windows `.cmd` launcher uses `setlocal DisableDelayedExpansion` and `set "MF_BIN=..."` / `call "%%MF_BIN%%"` indirection so paths containing `%`, `^`, `&`, `!`, or spaces survive verbatim without `%` double-expansion and propagate exit codes cleanly.
+- **Automated Release Notes & CI npm Verification**:
+  - Added `src/release/extract-release-notes.ts` and updated `.github/workflows/release.yml` to automatically generate English GitHub Release Notes directly from `CHANGELOG.md`.
+  - Added end-to-end `build:npm` → `npm pack` → isolated `npm install` → CLI execution smoke checks across macOS, Linux, and Windows in `.github/workflows/ci.yml`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

@@ -75,7 +75,7 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     assert.equal(v1.stderr, '');
     assert.equal(v1.stdout, v2.stdout);
     const lines = v1.stdout.trim().split('\n');
-    assert.equal(lines[0], 'milestone-flow 0.3.0');
+    assert.equal(lines[0], 'milestone-flow 0.4.0');
     assert.ok(lines[1].startsWith('claude-code mf-claude-code-matrix-2026-12-10-v2: 2.1.340'));
     assert.ok(lines[2].startsWith('codex mf-codex-cli-matrix-2026-12-10-v2: 0.174.0-alpha.17'));
     assert.ok(lines[3].startsWith('agy mf-agy-matrix-2026-12-10-v2: 1.4.10, 2.39.0'));
