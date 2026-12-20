@@ -362,6 +362,16 @@ const WINDOWS_SAFE_BARE_ARG_RE = /^[A-Za-z0-9._:/-]+$/;
 const WINDOWS_SAFE_JSON_QUOTED_ARG_RE = /^[A-Za-z0-9_{}:."/-]+$/;
 const WINDOWS_VALID_COMSPEC_RE = /^[A-Za-z]:\\[^"\0\r\n%!]+\\cmd\.exe$/i;
 
+function lookupEnvCaseInsensitive(env: NodeJS.ProcessEnv, target: string): string | undefined {
+  const direct = env[target];
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct;
+  const lower = target.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim().length > 0) return v;
+  }
+  return undefined;
+}
+
 /** Wrap `.cmd`/`.bat` invocations on Windows through absolute `cmd.exe /d /v:off /s /c` with strict
  * metacharacter and balanced-quote validation plus `windowsVerbatimArguments: true` (Node 22/24
  * CVE-2024-27980 rejects direct `spawn(..., { shell: false })` on batch files with `EINVAL`). */
@@ -404,9 +414,9 @@ export function wrapWindowsBatchCommand(
       encodedArgs.push(`"${escaped}"`);
     }
   }
-  const rawComspec = env.ComSpec ?? env.COMSPEC ?? (platform === process.platform ? process.env.ComSpec : undefined);
+  const rawComspec = lookupEnvCaseInsensitive(env, 'ComSpec');
   let comspec: string;
-  if (typeof rawComspec === 'string' && rawComspec.trim().length > 0) {
+  if (typeof rawComspec === 'string') {
     const trimmed = rawComspec.trim();
     if (!WINDOWS_VALID_COMSPEC_RE.test(trimmed) || trimmed.split(/[\\/]/).includes('..')) {
       throw new ProtocolError('INVALID_ARGUMENT', `Refusing invalid Windows ComSpec path: ${trimmed}`);

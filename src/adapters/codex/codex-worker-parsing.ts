@@ -50,7 +50,16 @@ export function resolveWindowsSystem32Exe(
   exeName: 'cmd.exe' | 'taskkill.exe',
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const rawRoot = env.SystemRoot || env.WINDIR || process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const lookup = (target: string): string | undefined => {
+    const direct = env[target];
+    if (typeof direct === 'string' && direct.trim().length > 0) return direct;
+    const lower = target.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower && typeof v === 'string' && v.trim().length > 0) return v;
+    }
+    return undefined;
+  };
+  const rawRoot = lookup('SystemRoot') || lookup('WINDIR') || 'C:\\Windows';
   const trimmed = rawRoot.trim().replace(/[\\/]+$/, '');
   const safeRoot =
     WINDOWS_SYSTEM_ROOT_RE.test(trimmed) && !trimmed.split(/[\\/]/).includes('..')

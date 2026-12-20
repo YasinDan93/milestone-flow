@@ -1617,8 +1617,27 @@ test('CONS-14: compiled binaries disable bunfig/.env autoload, BUN_BE_BUN helper
     );
     const fallbackComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', { SystemRoot: 'D:\\Windows' });
     assert.equal(fallbackComspec.command, 'D:\\Windows\\System32\\cmd.exe');
-    const defaultComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {});
-    assert.equal(defaultComspec.command, 'C:\\Windows\\System32\\cmd.exe');
+    const lowerComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {
+      comspec: 'E:\\Windows\\System32\\cmd.exe',
+    });
+    assert.equal(lowerComspec.command, 'E:\\Windows\\System32\\cmd.exe');
+    const prevProcessComSpec = process.env.ComSpec;
+    const prevProcessSystemRoot = process.env.SystemRoot;
+    try {
+      process.env.ComSpec = 'Z:\\Windows\\System32\\cmd.exe';
+      process.env.SystemRoot = 'Z:\\Windows';
+      const isolatedSystemRoot = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {
+        SystemRoot: 'D:\\Windows',
+      });
+      assert.equal(isolatedSystemRoot.command, 'D:\\Windows\\System32\\cmd.exe');
+      const defaultComspec = wrapWindowsBatchCommand('C:\\tools\\claude.cmd', ['--version'], 'win32', {});
+      assert.equal(defaultComspec.command, 'C:\\Windows\\System32\\cmd.exe');
+    } finally {
+      if (prevProcessComSpec === undefined) delete process.env.ComSpec;
+      else process.env.ComSpec = prevProcessComSpec;
+      if (prevProcessSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = prevProcessSystemRoot;
+    }
 
     // Cross-OS absolute path check for reviewer denied_read_paths
     assert.equal(isAbsoluteCrossOsPath('C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\my-project', 'win32'), true);
