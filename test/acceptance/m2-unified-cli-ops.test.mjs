@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -18,8 +18,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  approveAndStartPlan,
+  ensureAutonomousDeliverySchema,
+} from '../../src/application/autonomous-runner-plan.ts';
+import { setWorkspaceHostGrant } from '../../src/host/shared/workspace-runtime.ts';
 import { runMilestoneFlowCli } from '../../src/cli/main.ts';
 import { createMilestoneFlowStdioMcpServer } from '../../src/mcp/stdio-server.ts';
+import { foundationMigration, initializeDatabase } from '../../src/storage/project-store.ts';
 import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
 
 function setupCliSandbox() {
@@ -75,10 +81,12 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     assert.equal(v1.stderr, '');
     assert.equal(v1.stdout, v2.stdout);
     const lines = v1.stdout.trim().split('\n');
-    assert.equal(lines[0], 'milestone-flow 0.4.0');
+    assert.equal(lines[0], 'milestone-flow 0.5.0');
     assert.ok(lines[1].startsWith('claude-code mf-claude-code-matrix-2026-12-10-v2: 2.1.340'));
     assert.ok(lines[2].startsWith('codex mf-codex-cli-matrix-2026-12-10-v2: 0.174.0-alpha.17'));
     assert.ok(lines[3].startsWith('agy mf-agy-matrix-2026-12-10-v2: 1.4.10, 2.39.0'));
+    assert.ok(lines[4].startsWith('opencode mf-opencode-matrix-2026-12-20-v1: 1.0.0'));
+    assert.ok(lines[5].startsWith('grokbuild mf-grokbuild-matrix-2026-12-20-v1: 1.0.67'));
 
     for (const badArgv of [
       [],
@@ -86,6 +94,8 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
       ['version', '--extra'],
       ['install', '--host', 'claude-code'],
       ['install', '--host', 'codex', '--workspace', sb.workspace, '--agy-data-dir', sb.agyDataDir],
+      ['install', '--host', 'opencode', '--workspace', sb.workspace, '--legacy-cursor'],
+      ['uninstall', '--host', 'claude-code', '--workspace', sb.workspace, '--legacy-cursor'],
       ['doctor', '--host', 'claude-code'],
       ['trim', '--audit-max-bytes', '100'],
       ['trim', '--agy-state-max-age-days', '0'],
@@ -97,15 +107,17 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     }
 
     // Hook dispatch always exits 0 with empty stderr (AGY outputs "{}")
-    const badClaudeHook = runMilestoneFlowCli({
-      argv: ['hook', 'claude-code', '--config', '/nonexistent/cfg.json'],
-      stdinText: '{}',
-      env: sb.env,
-      forbiddenRoots: [sb.forbiddenRoot],
-    });
-    assert.equal(badClaudeHook.exitCode, 0);
-    assert.equal(badClaudeHook.stderr, '');
-    assert.equal(badClaudeHook.stdout, '');
+    for (const host of ['claude-code', 'opencode', 'grokbuild', 'cursor']) {
+      const badHook = runMilestoneFlowCli({
+        argv: ['hook', host, '--config', '/nonexistent/cfg.json'],
+        stdinText: '{}',
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(badHook.exitCode, 0, host);
+      assert.equal(badHook.stderr, '', host);
+      assert.equal(badHook.stdout, '', host);
+    }
 
     const badAgyHook = runMilestoneFlowCli({
       argv: ['hook', 'agy', '--config', '/nonexistent/cfg.json', '--event', 'PreInvocation'],
@@ -853,7 +865,7 @@ test('CLI-08: doctor supports --host mcp --workspace and MCP-only bare doctor cl
       forbiddenRoots: [sb.forbiddenRoot],
     });
     assert.equal(pairErr.exitCode, 2);
-    assert.ok(pairErr.stderr.includes('doctor --host <claude-code|codex|agy|mcp> --workspace <W>'));
+    assert.ok(pairErr.stderr.includes('doctor --host <claude-code|codex|agy|opencode|grokbuild|cursor|mcp> --workspace <W>'));
 
     // 5. Corrupted mcp.json causes both bare doctor and doctor --host mcp to fail closed (exit 1, configValid: false)
     writeFileSync(join(sb.mfHome, 'config', 'mcp.json'), '{bad json\n', { mode: 0o600 });
@@ -935,6 +947,611 @@ test('CLI-09: doctor --host mcp and bare doctor leave zero -wal/-shm sidecars in
       ['state.sqlite'],
       'bare doctor must not leave state.sqlite-wal or state.sqlite-shm in the project directory',
     );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-10: OpenCode ESM plugin (live dynamic import) and Grok Build / Cursor (default + --legacy-cursor + Windows) full lifecycle, coexistence, and symlink refusal', async () => {
+  const sb = setupCliSandbox();
+  try {
+    const cliMainTsPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'cli', 'main.ts');
+    const liveRunnerMjs = join(sb.mfHome, 'bin', 'live-cli-runner.mjs');
+    writeFileSync(
+      liveRunnerMjs,
+      [
+        'import { readFileSync } from "node:fs";',
+        `import { runMilestoneFlowCli } from ${JSON.stringify(pathToFileURL(cliMainTsPath).href)};`,
+        'const stdinText = readFileSync(0, "utf8");',
+        `const res = runMilestoneFlowCli({ argv: process.argv.slice(2), stdinText, env: process.env, forbiddenRoots: [${JSON.stringify(sb.forbiddenRoot)}] });`,
+        'if (res.stdout) process.stdout.write(res.stdout);',
+        'if (res.stderr) process.stderr.write(res.stderr);',
+        'process.exit(res.exitCode);',
+      ].join('\n') + '\n',
+      { mode: 0o700 },
+    );
+    const liveBin = join(sb.mfHome, 'bin', 'milestone-flow-live');
+    writeFileSync(
+      liveBin,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(liveRunnerMjs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    if (process.platform !== 'win32') chmodSync(liveBin, 0o755);
+
+    // 1. OpenCode install dry-run -> apply -> live ESM dynamic import -> doctor -> foreign conflict -> uninstall
+    const ocDry = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocDry.exitCode, 0, ocDry.stderr);
+    const ocDryBody = JSON.parse(ocDry.stdout);
+    assert.equal(ocDryBody.applied, false);
+    assert.equal(ocDryBody.hostConfigChange, 'added');
+    assert.equal(existsSync(ocDryBody.hostConfigPath), false);
+
+    const ocApply = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocApply.exitCode, 0, ocApply.stderr);
+    const ocBody = JSON.parse(ocApply.stdout);
+    assert.equal(ocBody.applied, true);
+    assert.equal(existsSync(ocBody.hostConfigPath), true);
+    assert.ok(ocBody.hostConfigPath.endsWith(join('.opencode', 'plugins', 'milestone-flow.js')));
+
+    // Verify OpenCode 1.19.5 flat loader glob `{plugin,plugins}/*.{ts,js}` discovers the plugin
+    const ocPluginsDir = join(sb.workspace, '.opencode', 'plugins');
+    const matchedOpenCodePlugins = readdirSync(ocPluginsDir).filter(
+      (name) => (name.endsWith('.js') || name.endsWith('.ts')) && statSync(join(ocPluginsDir, name)).isFile(),
+    );
+    assert.deepEqual(matchedOpenCodePlugins, ['milestone-flow.js']);
+
+    // Verify generated OpenCode plugin uses non-blocking async spawn (never spawnSync)
+    const generatedPluginSrc = readFileSync(ocBody.hostConfigPath, 'utf8');
+    assert.equal(generatedPluginSrc.includes('spawnSync'), false);
+    assert.ok(generatedPluginSrc.includes('import { spawn } from "node:child_process";'));
+
+    // Verify legacy .opencode/plugins/milestone-flow/index.js cleanup:
+    // (a) Owned legacy file is migrated & deleted on install --apply
+    const legacyOcDir = join(ocPluginsDir, 'milestone-flow');
+    const legacyOcFile = join(legacyOcDir, 'index.js');
+    mkdirSync(legacyOcDir, { recursive: true });
+    writeFileSync(legacyOcFile, generatedPluginSrc);
+    const ocMigrate = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocMigrate.exitCode, 0, ocMigrate.stderr);
+    assert.ok(JSON.parse(ocMigrate.stdout).notes.includes('opencode_legacy_plugin_migrated'));
+    assert.equal(existsSync(legacyOcFile), false);
+    assert.equal(existsSync(legacyOcDir), false);
+
+    // (b) Foreign file at legacy path is NEVER touched by install or uninstall
+    mkdirSync(legacyOcDir, { recursive: true });
+    writeFileSync(legacyOcFile, '// third-party legacy file\nexport default async () => ({});\n');
+    const ocKeepForeign = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocKeepForeign.exitCode, 0, ocKeepForeign.stderr);
+    assert.equal(JSON.parse(ocKeepForeign.stdout).notes.includes('opencode_legacy_plugin_migrated'), false);
+    assert.equal(existsSync(legacyOcFile), true);
+    rmSync(legacyOcDir, { recursive: true, force: true });
+
+    // Doctor passes for OpenCode
+    const ocDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocDoc.exitCode, 0, ocDoc.stdout);
+    const ocDocEntry = JSON.parse(ocDoc.stdout).entries[0];
+    assert.equal(ocDocEntry.host, 'opencode');
+    assert.equal(ocDocEntry.configValid, true);
+    assert.equal(ocDocEntry.versionSupported, true);
+    assert.equal(ocDocEntry.registered, true);
+    assert.equal(ocDocEntry.binary, 'ok');
+    assert.equal(ocDocEntry.authorization, 'blank');
+
+    // Seed authorized project and execute the REAL generated OpenCode ESM plugin via dynamic import()
+    if (process.platform !== 'win32') {
+      const mfDir = join(sb.workspace, '.milestone-flow');
+      mkdirSync(mfDir, { recursive: true });
+      const dbPath = join(mfDir, 'state.sqlite');
+      const db = openCompatSqlite(dbPath, { readonly: false });
+      const projectId = '00000000-0000-4000-8000-000000000010';
+      initializeDatabase(db, foundationMigration('project'), () => {
+        db.prepare(
+          'INSERT INTO project_meta(singleton, project_id, store_id, epoch, state_version, event_sequence) VALUES(1,?,?,?,0,?)',
+        ).run(projectId, '00000000-0000-4000-8000-000000000011', '00000000-0000-4000-8000-000000000012', '0');
+      });
+      ensureAutonomousDeliverySchema(db, null);
+      approveAndStartPlan({
+        project_db: db,
+        project_id: projectId,
+        approval_id: 'approval-cli-10',
+        actor_ref: 'owner:local',
+        session_ref: 'owner-session-cli-10',
+        plan: {
+          milestone_id: 'M5-OC',
+          packages: [{ package_id: 'pkg-oc' }],
+          cards: [
+            {
+              card_id: 'card-oc-1',
+              package_id: 'pkg-oc',
+              allowed_paths: ['src/index.ts'],
+              initial_prompt: 'Implement opencode feature',
+              model: 'test-model',
+              checks: [{ id: 'c1', command: 'true' }],
+            },
+          ],
+          budget_limit_units: 5,
+        },
+      });
+      setWorkspaceHostGrant(db, { principal: 'owner:local', status: 'active' });
+      db.close();
+
+      // Note: liveBin runs inside real process env; ensure TMPDIR is not blocking sb.mfHome
+      const pluginMod = await import(`${pathToFileURL(ocBody.hostConfigPath).href}?t=${Date.now()}`);
+      const hooks = await pluginMod.default({ directory: sb.workspace });
+      assert.equal(typeof hooks['experimental.chat.system.transform'], 'function');
+      assert.equal(typeof hooks['tool.execute.after'], 'function');
+
+      // Live E2E: experimental.chat.system.transform spawns MF_BIN and mutates output.system in place!
+      const systemOut = { system: ['existing-system'] };
+      await hooks['experimental.chat.system.transform']({ sessionID: 'oc-live-1' }, systemOut);
+      assert.equal(systemOut.system.length, 2, `expected injected context in systemOut: ${JSON.stringify(systemOut)}`);
+      assert.equal(systemOut.system[0], 'existing-system');
+      assert.ok(systemOut.system[1].includes('[milestone-flow] project='), systemOut.system[1]);
+
+      // Live E2E: tool.execute.after spawns MF_BIN asynchronously (exit 0 and exit 3) without blocking event loop!
+      let timerTickedWhileAsyncHookPending = false;
+      const hookPromise = hooks['tool.execute.after'](
+        { tool: 'bash', sessionID: 'oc-live-1', callID: 'oc-live-call-1', args: { command: 'npm test' } },
+        { output: 'ok', metadata: { exit: 0 } },
+      );
+      await new Promise((resolve) => setImmediate(() => { timerTickedWhileAsyncHookPending = true; resolve(); }));
+      await hookPromise;
+      assert.equal(timerTickedWhileAsyncHookPending, true);
+
+      await hooks['tool.execute.after'](
+        { tool: 'bash', sessionID: 'oc-live-1', callID: 'oc-live-call-2', args: { command: 'exit 3' } },
+        { output: 'failed', metadata: { exit: 3 } },
+      );
+
+      // Top-level output.exit forwarding (new OpenCode bash node shape without metadata.exit)
+      await hooks['tool.execute.after'](
+        { tool: 'bash', sessionID: 'oc-live-1', callID: 'oc-live-call-3', args: { command: 'exit 5' } },
+        { output: 'top-level-exit', exit: 5 },
+      );
+
+      const dbLiveCheck = openCompatSqlite(dbPath, { readonly: true });
+      const liveRows = dbLiveCheck
+        .prepare('SELECT host, event_id, exit_code FROM host_command_observations ORDER BY event_id ASC')
+        .all();
+      dbLiveCheck.close();
+      assert.deepEqual(liveRows, [
+        { host: 'opencode', event_id: 'opencode:oc-live-1:oc-live-call-1', exit_code: 0 },
+        { host: 'opencode', event_id: 'opencode:oc-live-1:oc-live-call-2', exit_code: 3 },
+        { host: 'opencode', event_id: 'opencode:oc-live-1:oc-live-call-3', exit_code: 5 },
+      ]);
+
+      // P2-01 regression: overflow (>256 KiB stdout) against a SIGTERM-ignoring child MUST fire SIGKILL after 500ms!
+      const stubbornWs = join(sb.root, 'stubborn-oc-ws');
+      mkdirSync(stubbornWs, { recursive: true });
+      const stubbornPidFile = join(sb.root, 'stubborn-child.pid');
+      const stubbornBin = join(sb.mfHome, 'bin', 'stubborn-hook');
+      writeFileSync(
+        stubbornBin,
+        `#!${process.execPath}
+const fs = require('node:fs');
+process.on('SIGTERM', () => { /* ignore SIGTERM */ });
+fs.writeFileSync(${JSON.stringify(stubbornPidFile)}, String(process.pid));
+process.stdout.write('X'.repeat(300 * 1024));
+setInterval(() => {}, 1000);
+`,
+        { mode: 0o755 },
+      );
+      chmodSync(stubbornBin, 0o755);
+      const stubbornInst = runMilestoneFlowCli({
+        argv: ['install', '--host', 'opencode', '--workspace', stubbornWs, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', stubbornBin, '--apply'],
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(stubbornInst.exitCode, 0, stubbornInst.stderr);
+      const stubbornMod = await import(`${pathToFileURL(JSON.parse(stubbornInst.stdout).hostConfigPath).href}?t=${Date.now()}`);
+      const stubbornHooks = await stubbornMod.default({ directory: stubbornWs });
+      const sysStub = { system: ['base'] };
+      const t0 = Date.now();
+      await stubbornHooks['experimental.chat.system.transform']({ sessionID: 'oc-stub-1' }, sysStub);
+      assert.equal(sysStub.system.length, 1, 'overflowed hook must fail closed without injecting');
+      assert.ok(Date.now() - t0 < 4000, 'overflowed hook must return promptly');
+      assert.equal(existsSync(stubbornPidFile), true);
+      const stubbornPid = Number(readFileSync(stubbornPidFile, 'utf8').trim());
+      assert.ok(Number.isInteger(stubbornPid) && stubbornPid > 1);
+      // Wait past the 500ms SIGKILL grace window and verify the SIGTERM-ignoring child was actually killed!
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      let stubbornAlive = true;
+      try {
+        process.kill(stubbornPid, 0);
+      } catch (err) {
+        stubbornAlive = err?.code !== 'ESRCH';
+      }
+      if (stubbornAlive) {
+        try { process.kill(stubbornPid, 'SIGKILL'); } catch { /* cleanup */ }
+      }
+      assert.equal(stubbornAlive, false, 'P2-01: SIGKILL escalation timer must kill SIGTERM-ignoring child after overflow');
+    }
+
+    // Foreign OpenCode plugin file triggers host_config_conflict on both install & uninstall
+    const originalPlugin = readFileSync(ocBody.hostConfigPath, 'utf8');
+    writeFileSync(ocBody.hostConfigPath, '// foreign plugin\nexport default async () => ({});\n');
+    const ocConflict = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocConflict.exitCode, 2);
+    assert.equal(JSON.parse(ocConflict.stdout).error, 'host_config_conflict');
+    writeFileSync(ocBody.hostConfigPath, originalPlugin);
+
+    // OpenCode uninstall removes plugin with backup (and backup suffix does not match *.js / *.ts)
+    const ocUninst = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'opencode', '--workspace', sb.workspace, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocUninst.exitCode, 0, ocUninst.stderr);
+    const ocUninstBody = JSON.parse(ocUninst.stdout);
+    assert.equal(ocUninstBody.hostConfigChange, 'removed');
+    assert.equal(existsSync(ocBody.hostConfigPath), false);
+    assert.ok(ocUninstBody.backupPath && existsSync(ocUninstBody.backupPath));
+    assert.equal(ocUninstBody.backupPath.endsWith('.js') || ocUninstBody.backupPath.endsWith('.ts'), false);
+    assert.equal(existsSync(ocBody.hookConfigPath), false);
+
+    // Uninstall when ONLY an owned legacy .opencode/plugins/milestone-flow/index.js exists removes it with backup
+    mkdirSync(legacyOcDir, { recursive: true });
+    writeFileSync(legacyOcFile, generatedPluginSrc);
+    const ocUninstLegacy = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'opencode', '--workspace', sb.workspace, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocUninstLegacy.exitCode, 0, ocUninstLegacy.stderr);
+    const ocUninstLegacyBody = JSON.parse(ocUninstLegacy.stdout);
+    assert.equal(ocUninstLegacyBody.hostConfigChange, 'removed');
+    assert.equal(existsSync(legacyOcFile), false);
+    assert.equal(existsSync(legacyOcDir), false);
+    assert.ok(ocUninstLegacyBody.backupPath && existsSync(ocUninstLegacyBody.backupPath));
+    assert.equal(ocUninstLegacyBody.backupPath.endsWith('.js') || ocUninstLegacyBody.backupPath.endsWith('.ts'), false);
+
+    // 2. Grok Build default (.grok/hooks/milestone-flow.json) + third-party preservation + cursor alias + real wire E2E
+    const grokHooksDir = join(sb.workspace, '.grok', 'hooks');
+    mkdirSync(grokHooksDir, { recursive: true });
+    writeFileSync(
+      join(grokHooksDir, 'milestone-flow.json'),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo third-party' }] }],
+        },
+      }, null, 2) + '\n',
+    );
+
+    const gbApply = runMilestoneFlowCli({
+      argv: ['install', '--host', 'cursor', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.67', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbApply.exitCode, 0, gbApply.stderr);
+    const gbBody = JSON.parse(gbApply.stdout);
+    assert.equal(gbBody.host, 'grokbuild');
+    assert.ok(gbBody.hostConfigPath.endsWith(join('.grok', 'hooks', 'milestone-flow.json')));
+    assert.ok(gbBody.notes.includes('grokbuild_trust_required'));
+    assert.ok(gbBody.notes.includes('grokbuild_context_via_mcp'));
+    const gbJson = JSON.parse(readFileSync(gbBody.hostConfigPath, 'utf8'));
+    assert.equal(gbJson.hooks.UserPromptSubmit.length, 1, 'third-party UserPromptSubmit must be preserved without adding dead Grok prompt hook');
+    assert.equal(gbJson.hooks.PostToolUse[0].matcher, 'Bash|Shell|run_terminal_command');
+    assert.equal(gbJson.hooks.PostToolUseFailure[0].matcher, 'Bash|Shell|run_terminal_command');
+
+    // Live E2E: feed REAL Grok Build wire payloads (snake_case hookEventName + run_terminal_command + exit 0 & exit 7)
+    // directly into the exact command registered in .grok/hooks/milestone-flow.json!
+    if (process.platform !== 'win32') {
+      const registeredCmd = gbJson.hooks.PostToolUse[0].hooks[0].command;
+      for (const [callId, exitCode] of [['gb-live-0', 0], ['gb-live-7', 7]]) {
+        const payload = JSON.stringify({
+          hookEventName: 'post_tool_use',
+          hook_event_name: 'PostToolUse',
+          sessionId: 'gb-live-sess',
+          toolUseId: callId,
+          toolName: 'run_terminal_command',
+          cwd: sb.workspace,
+          workspaceRoot: sb.workspace,
+          toolInput: { command: `exit ${exitCode}` },
+          toolResult: { type: 'Bash', command: `exit ${exitCode}`, exit_code: exitCode, output_for_prompt: `out-${exitCode}` },
+          toolResultTruncated: false,
+        });
+        const runRes = spawnSync('/bin/sh', ['-c', registeredCmd], {
+          input: payload,
+          encoding: 'utf8',
+          env: sb.env,
+        });
+        assert.equal(runRes.status, 0, runRes.stderr);
+        assert.equal(runRes.stdout, '');
+      }
+      const dbGbCheck = openCompatSqlite(join(sb.workspace, '.milestone-flow', 'state.sqlite'), { readonly: true });
+      const gbLiveRows = dbGbCheck
+        .prepare("SELECT host, event_id, exit_code FROM host_command_observations WHERE host = 'grokbuild' ORDER BY event_id ASC")
+        .all();
+      dbGbCheck.close();
+      assert.deepEqual(gbLiveRows, [
+        { host: 'grokbuild', event_id: 'grokbuild:gb-live-sess:turn:gb-live-0', exit_code: 0 },
+        { host: 'grokbuild', event_id: 'grokbuild:gb-live-sess:turn:gb-live-7', exit_code: 7 },
+      ]);
+    }
+
+    const gbDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'cursor', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbDoc.exitCode, 0, gbDoc.stdout);
+    assert.equal(JSON.parse(gbDoc.stdout).entries[0].registered, true);
+
+    // P1-01 regression: co-located third-party commands inside the SAME rule group's `hooks` array
+    // across UserPromptSubmit, PostToolUse, and PostToolUseFailure MUST survive BOTH re-install and uninstall!
+    const ourCmd = gbJson.hooks.PostToolUse[0].hooks[0].command;
+    writeFileSync(
+      gbBody.hostConfigPath,
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            {
+              customMeta: 'keep-ups',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ups' },
+              ],
+            },
+            { hooks: [{ type: 'command', command: 'echo standalone-ups' }] },
+          ],
+          PostToolUse: [
+            {
+              matcher: 'Bash|Shell|run_terminal_command',
+              customMeta: 'keep-ptu',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ptu' },
+              ],
+            },
+            { matcher: 'Read', hooks: [{ type: 'command', command: 'echo standalone-ptu' }] },
+          ],
+          PostToolUseFailure: [
+            {
+              matcher: 'Bash|Shell|run_terminal_command',
+              customMeta: 'keep-ptuf',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ptuf' },
+              ],
+            },
+          ],
+        },
+      }, null, 2) + '\n',
+    );
+
+    const gbReinstall = runMilestoneFlowCli({
+      argv: ['install', '--host', 'grokbuild', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.67', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbReinstall.exitCode, 0, gbReinstall.stderr);
+    const gbAfterReinstall = JSON.parse(readFileSync(gbBody.hostConfigPath, 'utf8'));
+    assert.equal(gbAfterReinstall.hooks.UserPromptSubmit.length, 2);
+    assert.equal(gbAfterReinstall.hooks.UserPromptSubmit[0].customMeta, 'keep-ups');
+    assert.deepEqual(gbAfterReinstall.hooks.UserPromptSubmit[0].hooks, [{ type: 'command', command: 'echo colocated-ups' }]);
+    assert.equal(gbAfterReinstall.hooks.PostToolUse.length, 3);
+    assert.equal(gbAfterReinstall.hooks.PostToolUse[0].customMeta, 'keep-ptu');
+    assert.deepEqual(gbAfterReinstall.hooks.PostToolUse[0].hooks, [{ type: 'command', command: 'echo colocated-ptu' }]);
+    assert.equal(gbAfterReinstall.hooks.PostToolUseFailure.length, 2);
+    assert.equal(gbAfterReinstall.hooks.PostToolUseFailure[0].customMeta, 'keep-ptuf');
+    assert.deepEqual(gbAfterReinstall.hooks.PostToolUseFailure[0].hooks, [{ type: 'command', command: 'echo colocated-ptuf' }]);
+
+    // Re-inject co-located entries with ours and verify UNINSTALL also preserves all co-located third-party hooks!
+    writeFileSync(
+      gbBody.hostConfigPath,
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            {
+              customMeta: 'keep-ups',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ups' },
+              ],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: 'Bash|Shell|run_terminal_command',
+              customMeta: 'keep-ptu',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ptu' },
+              ],
+            },
+          ],
+          PostToolUseFailure: [
+            {
+              matcher: 'Bash|Shell|run_terminal_command',
+              customMeta: 'keep-ptuf',
+              hooks: [
+                { type: 'command', command: ourCmd, timeout: 10 },
+                { type: 'command', command: 'echo colocated-ptuf' },
+              ],
+            },
+          ],
+        },
+      }, null, 2) + '\n',
+    );
+
+    const gbUninst = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'grokbuild', '--workspace', sb.workspace, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbUninst.exitCode, 0, gbUninst.stderr);
+    const gbAfter = JSON.parse(readFileSync(gbBody.hostConfigPath, 'utf8'));
+    assert.equal(gbAfter.hooks.UserPromptSubmit.length, 1);
+    assert.equal(gbAfter.hooks.UserPromptSubmit[0].customMeta, 'keep-ups');
+    assert.deepEqual(gbAfter.hooks.UserPromptSubmit[0].hooks, [{ type: 'command', command: 'echo colocated-ups' }]);
+    assert.equal(gbAfter.hooks.PostToolUse.length, 1);
+    assert.equal(gbAfter.hooks.PostToolUse[0].customMeta, 'keep-ptu');
+    assert.deepEqual(gbAfter.hooks.PostToolUse[0].hooks, [{ type: 'command', command: 'echo colocated-ptu' }]);
+    assert.equal(gbAfter.hooks.PostToolUseFailure.length, 1);
+    assert.equal(gbAfter.hooks.PostToolUseFailure[0].customMeta, 'keep-ptuf');
+    assert.deepEqual(gbAfter.hooks.PostToolUseFailure[0].hooks, [{ type: 'command', command: 'echo colocated-ptuf' }]);
+
+    // 3. Legacy Cursor (--legacy-cursor -> .cursor/hooks.json) + third-party preservation + auto-detect uninstall
+    const cursorDir = join(sb.workspace, '.cursor');
+    mkdirSync(cursorDir, { recursive: true });
+    writeFileSync(
+      join(cursorDir, 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          beforeShellExecution: [{ command: 'echo guard' }],
+          afterShellExecution: [{ command: 'echo other-after' }],
+        },
+      }, null, 2) + '\n',
+    );
+    const lcApply = runMilestoneFlowCli({
+      argv: ['install', '--host', 'cursor', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.67', '--legacy-cursor', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(lcApply.exitCode, 0, lcApply.stderr);
+    const lcBody = JSON.parse(lcApply.stdout);
+    assert.ok(lcBody.hostConfigPath.endsWith(join('.cursor', 'hooks.json')));
+    assert.equal(lcBody.hookConfig.legacyCursor, true);
+    assert.equal(lcBody.notes.includes('grokbuild_trust_required'), false);
+    assert.ok(lcBody.notes.includes('legacy_cursor_exit_code_caveat'));
+    const lcJson = JSON.parse(readFileSync(lcBody.hostConfigPath, 'utf8'));
+    assert.equal(lcJson.version, 1);
+    assert.equal(lcJson.hooks.beforeShellExecution.length, 1);
+    assert.equal(lcJson.hooks.afterShellExecution.length, 2);
+    assert.equal(lcJson.hooks.beforeSubmitPrompt, undefined);
+    assert.equal(lcJson.hooks.sessionStart.length, 1);
+
+    const lcDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'grokbuild', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(lcDoc.exitCode, 0, lcDoc.stdout);
+    assert.equal(JSON.parse(lcDoc.stdout).entries[0].registered, true);
+
+    // Uninstall WITHOUT passing --legacy-cursor auto-detects legacyCursor from grokbuild-<ns>.json!
+    const lcUninst = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'grokbuild', '--workspace', sb.workspace, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(lcUninst.exitCode, 0, lcUninst.stderr);
+    const lcAfter = JSON.parse(readFileSync(lcBody.hostConfigPath, 'utf8'));
+    assert.equal(lcAfter.hooks.beforeShellExecution.length, 1);
+    assert.equal(lcAfter.hooks.afterShellExecution.length, 1);
+    assert.equal(lcAfter.hooks.afterShellExecution[0].command, 'echo other-after');
+    assert.equal(lcAfter.hooks.sessionStart, undefined);
+
+    // 4. Cross-OS platform: 'win32' works natively for opencode & grokbuild (with storageRoot persisted and double-quoted commands),
+    // while claude-code / codex / agy still refuse with hooks_unsupported_on_windows!
+    const winWs = join(sb.root, 'win-workspace');
+    mkdirSync(winWs, { recursive: true });
+    for (const legacyHost of ['claude-code', 'codex', 'agy']) {
+      const refused = runMilestoneFlowCli({
+        argv: ['install', '--host', legacyHost, '--workspace', winWs, '--principal', 'owner:win', '--host-version', '2.1.340', '--bin', sb.fakeBin],
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+        platform: 'win32',
+      });
+      assert.equal(refused.exitCode, 2, legacyHost);
+      assert.equal(JSON.parse(refused.stdout).error, 'hooks_unsupported_on_windows', legacyHost);
+    }
+
+    const winOc = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', winWs, '--principal', 'owner:win', '--host-version', '1.0.0', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(winOc.exitCode, 0, winOc.stderr);
+    const winOcBody = JSON.parse(winOc.stdout);
+    assert.equal(winOcBody.hookConfig.storageRoot, sb.mfHome);
+    const winOcDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', winWs],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(winOcDoc.exitCode, 0, winOcDoc.stdout);
+
+    const winGb = runMilestoneFlowCli({
+      argv: ['install', '--host', 'grokbuild', '--workspace', winWs, '--principal', 'owner:win', '--host-version', '1.0.67', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(winGb.exitCode, 0, winGb.stderr);
+    const winGbBody = JSON.parse(winGb.stdout);
+    assert.equal(winGbBody.hookConfig.storageRoot, sb.mfHome);
+    assert.equal(winGbBody.hookCommands[0].includes('MILESTONE_FLOW_HOME='), false, 'Windows hook command must not emit POSIX VAR=val prefix');
+    assert.ok(winGbBody.hookCommands[0].startsWith('"'));
+
+    const winGbDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'grokbuild', '--workspace', winWs],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(winGbDoc.exitCode, 0, winGbDoc.stdout);
+
+    const winGbUninst = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'grokbuild', '--workspace', winWs, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(winGbUninst.exitCode, 0, winGbUninst.stderr);
+    assert.equal(JSON.parse(winGbUninst.stdout).hostConfigChange, 'removed');
+
+    // Windows .cmd with unsafe batch metacharacters is refused fail-closed with path_unquotable
+    const unsafeWinCmd = join(sb.mfHome, 'bin', 'mf&evil.cmd');
+    const unsafeWinOc = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', winWs, '--principal', 'owner:win', '--host-version', '1.0.0', '--bin', unsafeWinCmd],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+    });
+    assert.equal(unsafeWinOc.exitCode, 2);
+    assert.equal(JSON.parse(unsafeWinOc.stdout).error, 'path_unquotable');
+
+    // 5. Ancestor symlink guard under workspace (.opencode/plugins symlinked -> rejected fail-closed)
+    const symWs = join(sb.root, 'sym-workspace');
+    const outsideTarget = join(sb.root, 'outside-target');
+    mkdirSync(join(symWs, '.opencode'), { recursive: true });
+    mkdirSync(outsideTarget, { recursive: true });
+    symlinkSync(outsideTarget, join(symWs, '.opencode', 'plugins'), process.platform === 'win32' ? 'junction' : 'dir');
+    const symRefused = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', symWs, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(symRefused.exitCode, 2);
+    assert.equal(JSON.parse(symRefused.stdout).error, 'host_config_not_regular');
   } finally {
     sb.cleanup();
   }

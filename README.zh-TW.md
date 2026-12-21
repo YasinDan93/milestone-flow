@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [變更日誌](CHANGELOG.md) · [架構決策紀錄 (ADR)](docs/adr/001-dual-db-budget-and-side-effect-fences.md) · [安全政策](SECURITY.md) · [開源授權 (Apache-2.0)](LICENSE)
 
-**Milestone Flow** 是專為 AI-native 軟體交付打造的本機優先高可靠執行層，支援 **Claude Code**、**Codex CLI** 與 **Antigravity（AGY）**。
+**Milestone Flow** 是專為 AI-native 軟體交付打造的本機優先高可靠執行層，支援 **Claude Code**、**Codex CLI**、**Antigravity（AGY）**、**OpenCode** 與 **Cursor / Grok Build**。
 
 它位於開發代理底層，提供可恢復的 SQLite 狀態機、雙帳本預算閘門與防竄改交付機制：
 
@@ -22,6 +22,8 @@
 | Claude Code | `mf-claude-code-matrix-2026-12-10-v2` | `>= 2.1.340` 且 `< 3.0.0` | `2.1.340` |
 | Codex CLI | `mf-codex-cli-matrix-2026-12-10-v2` | `>= 0.174.0-alpha.17` 且 `< 0.175.0`（僅接受 `-alpha.N` 後綴） | `0.174.0-alpha.17` |
 | Antigravity / AGY | `mf-agy-matrix-2026-12-10-v2` | `>= 1.4.10` 且 `< 2.0.0`，或 `>= 2.39.0` 且 `< 3.0.0` | `1.4.10`, `2.39.0` |
+| OpenCode | `mf-opencode-matrix-2026-12-20-v1` | `>= 1.0.0` 且 `< 2.0.0`（macOS / Linux / Windows 原生支援） | `1.0.0` |
+| Cursor / Grok Build | `mf-grokbuild-matrix-2026-12-20-v1` | `>= 1.0.0` 且 `< 2.0.0`（macOS / Linux / Windows 原生支援） | `1.0.67` |
 
 執行 `milestone-flow --version` 可檢視內建版本矩陣。
 
@@ -72,6 +74,13 @@ milestone-flow install --host codex --workspace /絕對路徑/專案目錄 --pri
 
 # Antigravity / AGY（macOS/Linux；於 <工作區>/.agents/hooks.json 寫入獨立 "milestone-flow" 群組）
 milestone-flow install --host agy --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.4.10 --apply
+
+# OpenCode（macOS/Linux/Windows；於 <工作區>/.opencode/plugins/milestone-flow.js 產生非同步零相依 ESM 外掛）
+milestone-flow install --host opencode --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.0.0 --apply
+
+# Cursor / Grok Build（macOS/Linux/Windows；預設寫入 <工作區>/.grok/hooks/milestone-flow.json 記錄指令觀測，支援別名 `--host cursor`；加 `--legacy-cursor` 寫入 <工作區>/.cursor/hooks.json）
+milestone-flow install --host grokbuild --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.0.67 --apply
+milestone-flow install --host cursor --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.0.67 --legacy-cursor --apply
 ```
 
 `--apply` 的安全保證：
@@ -79,8 +88,11 @@ milestone-flow install --host agy --workspace /絕對路徑/專案目錄 --princ
 - 修改既有宿主設定檔前，先建立 `0600` 權限時間戳備份（`<原路徑>.milestone-flow-backup-<UTC時間>`，同秒重名依序加 `-2`、`-3`）。
 - 所有檔案寫入皆採同目錄 `O_EXCL | O_NOFOLLOW` 原子寫入（拒絕符號連結），並在寫入掛鉤設定後立即以對應宿主載入器自檢，失敗則自動回滾，不碰宿主設定檔。
 - 僅產生獨立的 `<MILESTONE_FLOW_HOME>/config/mcp.json` 並印出 `mcpServerCommand`（`install --host mcp` 亦輸出 `clientConfigs`），**不會自動修改宿主的 MCP 清單**。
-- **Windows 提醒**：Windows 不支援安裝三端掛鉤，執行掛鉤安裝會於檢核與寫入前直接以退出碼 `2` 回傳 `hooks_unsupported_on_windows`；請改用 `milestone-flow install --host mcp`（已於實體 Windows 11 實機驗證純 Node MCP 安裝、6 工具 stdio 握手與 `windows-x64.exe` 建置，並持續執行 GitHub Actions Windows CI）。
-- **Codex CLI 提醒**：安裝完成後需於 Codex 內手動確認掛鉤信任（輸出 `notes` 含 `codex_trust_required`）。
+- **Windows 提醒**：**OpenCode**（`--host opencode`）與 **Cursor / Grok Build**（`--host grokbuild` / `--host cursor`，可選 `--legacy-cursor`）薄掛鉤原生支援 Windows、macOS 與 Linux；舊三端（`claude-code`、`codex`、`agy`）於 Windows 仍會於檢核與寫入前直接以退出碼 `2` 回傳 `hooks_unsupported_on_windows`，請對該三端改用 `milestone-flow install --host mcp`（已於 Windows 11 與持續 GitHub Actions Windows CI 驗證）。
+- **Codex CLI、Grok Build 與舊版 Cursor 提醒**：
+  - 安裝 Codex 或預設 Grok Build 專案掛鉤後，須於對應宿主內手動確認專案掛鉤信任（`codex_trust_required` / `grokbuild_trust_required`）。
+  - 預設 **Grok Build** 掛鉤透過 `PostToolUse` 與 `PostToolUseFailure` 冪等記錄 `run_terminal_command` / `Bash` / `Shell` 指令觀測；因 Grok Build 目前會丟棄放行態 `UserPromptSubmit` 掛鉤的標準輸出，請搭配 `stdio` MCP（`mf_status`）讀取交付上下文（`grokbuild_context_via_mcp`）。
+  - `--legacy-cursor` 寫入 `.cursor/hooks.json`（`sessionStart` 注入 `additional_context`，`afterShellExecution` 採失敗關閉原則記錄指令觀測）。若舊版 Cursor 的 `afterShellExecution` 載荷未提供整數退出碼，Milestone Flow 會失敗關閉（`exit_code_unavailable`）而不會猜測退出碼 0（`legacy_cursor_exit_code_caveat`），請搭配 `stdio` MCP 使用。
 
 ### 3. 手動登記本機 `stdio` MCP（6 個核心工具）
 

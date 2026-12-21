@@ -27,10 +27,20 @@ import {
   CODEX_VERSION_MATRIX_REVISION,
   SUPPORTED_CODEX_CLI_VERSIONS,
 } from "../host/codex/version-matrix.ts";
+import { runGrokBuildHookEntry } from "../host/grokbuild/hook-entry.ts";
+import {
+  GROKBUILD_VERSION_MATRIX_REVISION,
+  SUPPORTED_GROKBUILD_VERSIONS,
+} from "../host/grokbuild/version-matrix.ts";
+import { runOpenCodeHookEntry } from "../host/opencode/hook-entry.ts";
+import {
+  OPENCODE_VERSION_MATRIX_REVISION,
+  SUPPORTED_OPENCODE_VERSIONS,
+} from "../host/opencode/version-matrix.ts";
 import { runMilestoneFlowMcpBin } from "../mcp/bin.ts";
 import { runDoctorCommand, type DoctorHost } from "./doctor.ts";
 import { runInstallCommand, runInstallMcpCommand, runUninstallCommand } from "./install.ts";
-import { isSupportedHost, type SupportedHost } from "./paths.ts";
+import { normalizeSupportedHost, type SupportedHost } from "./paths.ts";
 import { runPlanValidateCommand } from "./plan-validate.ts";
 import {
   runInstallLauncherCliCommand,
@@ -67,12 +77,12 @@ export type MilestoneFlowCliResult = CliCommandOutput;
 const USAGE_TEXT = [
   "usage: milestone-flow <command> [options]",
   "  version | --version",
-  "  hook <claude-code|codex|agy> [hook-args...]",
-  "  install --host <H> --workspace <W> --principal <P> --host-version <V> [--agy-data-dir <D>] [--bin <B>] [--apply]",
+  "  hook <claude-code|codex|agy|opencode|grokbuild|cursor> [hook-args...]",
+  "  install --host <H> --workspace <W> --principal <P> --host-version <V> [--agy-data-dir <D>] [--legacy-cursor] [--bin <B>] [--apply]",
   "  install --host mcp --workspace <W> --principal <P> [--bin <B>] [--apply]",
-  "  uninstall --host <H> --workspace <W> [--apply]",
+  "  uninstall --host <H> --workspace <W> [--legacy-cursor] [--apply]",
   "  doctor",
-  "  doctor --host <claude-code|codex|agy|mcp> --workspace <W>",
+  "  doctor --host <claude-code|codex|agy|opencode|grokbuild|cursor|mcp> --workspace <W>",
   "  trim [--audit-max-bytes <N>] [--agy-state-max-age-days <D>] [--apply]",
   "  mcp --config <path> [--workspace <path>]",
   "  init --workspace <W> --principal <P> [--apply]",
@@ -100,6 +110,8 @@ export function versionText(): string {
     `claude-code ${CLAUDE_CODE_VERSION_MATRIX_REVISION}: ${SUPPORTED_CLAUDE_CODE_VERSIONS.join(", ")}`,
     `codex ${CODEX_VERSION_MATRIX_REVISION}: ${SUPPORTED_CODEX_CLI_VERSIONS.join(", ")}`,
     `agy ${AGY_VERSION_MATRIX_REVISION}: ${SUPPORTED_AGY_VERSIONS.join(", ")}`,
+    `opencode ${OPENCODE_VERSION_MATRIX_REVISION}: ${SUPPORTED_OPENCODE_VERSIONS.join(", ")}`,
+    `grokbuild ${GROKBUILD_VERSION_MATRIX_REVISION}: ${SUPPORTED_GROKBUILD_VERSIONS.join(", ")}`,
   ].join("\n") + "\n";
 }
 
@@ -163,6 +175,14 @@ function dispatchHook(
       const res = runCodexHookEntry(common);
       return { exitCode: 0, stdout: res.stdout, stderr: "" };
     }
+    if (host === "opencode") {
+      const res = runOpenCodeHookEntry(common);
+      return { exitCode: 0, stdout: res.stdout, stderr: "" };
+    }
+    if (host === "grokbuild") {
+      const res = runGrokBuildHookEntry(common);
+      return { exitCode: 0, stdout: res.stdout, stderr: "" };
+    }
     const res = runAgyHookEntry(common);
     return {
       exitCode: 0,
@@ -191,27 +211,30 @@ export function runMilestoneFlowCli(
   }
 
   if (cmd === "hook") {
-    if (rest.length < 1 || !isSupportedHost(rest[0])) {
+    const normalized = rest.length >= 1 ? normalizeSupportedHost(rest[0]) : null;
+    if (normalized === null) {
       return usageError();
     }
-    return dispatchHook(rest[0], rest.slice(1), input);
+    return dispatchHook(normalized, rest.slice(1), input);
   }
 
   if (cmd === "install") {
     const parsed = parseFlags(
       rest,
       new Set(["--host", "--workspace", "--principal", "--host-version", "--agy-data-dir", "--bin"]),
-      new Set(["--apply"]),
+      new Set(["--apply", "--legacy-cursor"]),
     );
     if (parsed === null) return usageError();
     const rawHost = parsed.values.get("--host");
     const rawWorkspace = parsed.values.get("--workspace");
     const rawBin = parsed.values.get("--bin");
+    const legacyCursor = parsed.bools.has("--legacy-cursor");
     if (rawHost === "mcp") {
       if (
         rawWorkspace === undefined ||
         parsed.values.has("--host-version") ||
-        parsed.values.has("--agy-data-dir")
+        parsed.values.has("--agy-data-dir") ||
+        legacyCursor
       ) {
         return usageError();
       }
@@ -226,19 +249,24 @@ export function runMilestoneFlowCli(
         ...(input.platform !== undefined ? { platform: input.platform } : {}),
       });
     }
-    if (!isSupportedHost(rawHost) || rawWorkspace === undefined) {
+    const normalizedHost = normalizeSupportedHost(rawHost);
+    if (normalizedHost === null || rawWorkspace === undefined) {
       return usageError();
     }
     const rawAgyDataDir = parsed.values.get("--agy-data-dir");
-    if (rawHost !== "agy" && rawAgyDataDir !== undefined) {
+    if (normalizedHost !== "agy" && rawAgyDataDir !== undefined) {
+      return usageError();
+    }
+    if (normalizedHost !== "grokbuild" && legacyCursor) {
       return usageError();
     }
     return runInstallCommand({
-      host: rawHost,
+      host: normalizedHost,
       workspace: rawWorkspace,
       principal: parsed.values.get("--principal"),
       hostVersion: parsed.values.get("--host-version"),
       ...(rawAgyDataDir !== undefined ? { agyDataDir: rawAgyDataDir } : {}),
+      ...(legacyCursor ? { legacyCursor: true } : {}),
       ...(rawBin !== undefined ? { bin: rawBin } : {}),
       apply: parsed.bools.has("--apply"),
       env: input.env,
@@ -252,21 +280,28 @@ export function runMilestoneFlowCli(
     const parsed = parseFlags(
       rest,
       new Set(["--host", "--workspace"]),
-      new Set(["--apply"]),
+      new Set(["--apply", "--legacy-cursor"]),
     );
     if (parsed === null) return usageError();
     const rawHost = parsed.values.get("--host");
     const rawWorkspace = parsed.values.get("--workspace");
-    if (!isSupportedHost(rawHost) || rawWorkspace === undefined) {
+    const legacyCursor = parsed.bools.has("--legacy-cursor");
+    const normalizedHost = normalizeSupportedHost(rawHost);
+    if (normalizedHost === null || rawWorkspace === undefined) {
+      return usageError();
+    }
+    if (normalizedHost !== "grokbuild" && legacyCursor) {
       return usageError();
     }
     return runUninstallCommand({
-      host: rawHost,
+      host: normalizedHost,
       workspace: rawWorkspace,
+      ...(legacyCursor ? { legacyCursor: true } : {}),
       apply: parsed.bools.has("--apply"),
       env: input.env,
       ...(input.forbiddenRoots !== undefined ? { forbiddenRoots: input.forbiddenRoots } : {}),
       ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
     });
   }
 
@@ -283,10 +318,13 @@ export function runMilestoneFlowCli(
       const rawHost = parsed.values.get("--host");
       if (rawHost === "mcp") {
         host = "mcp";
-      } else if (isSupportedHost(rawHost)) {
-        host = rawHost;
       } else {
-        return usageError();
+        const normalizedHost = normalizeSupportedHost(rawHost);
+        if (normalizedHost !== null) {
+          host = normalizedHost;
+        } else {
+          return usageError();
+        }
       }
     }
     const workspace = parsed.values.get("--workspace");

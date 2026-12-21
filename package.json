@@ -1,6 +1,6 @@
 {
   "name": "milestone-flow",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "Local-first high-reliability AI-native SDLC execution runtime, standalone Web UI console, host hooks, and stdio MCP server",
@@ -20,6 +20,9 @@
     "mcp",
     "claude-code",
     "codex",
+    "opencode",
+    "cursor",
+    "grokbuild",
     "workflow",
     "code-review",
     "sqlite"

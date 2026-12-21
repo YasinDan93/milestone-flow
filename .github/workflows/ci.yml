@@ -305,6 +305,24 @@ jobs:
             assert.equal(listRep.result.tools.length, 6);
             const statusRep = replies.find((r) => r.id === 3);
             assert.ok(statusRep && statusRep.result && Array.isArray(statusRep.result.content));
+
+            // Real Windows native thin hook install / doctor / uninstall for OpenCode & Grok Build / Cursor
+            const ocInst = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", "opencode", "--workspace", ws, "--principal", "owner:ci", "--host-version", "1.0.0", "--bin", fakeBin, "--apply"], { env, encoding: "utf8" });
+            assert.equal(ocInst.status, 0, ocInst.stderr);
+            assert.equal(existsSync(join(ws, ".opencode", "plugins", "milestone-flow.js")), true);
+            const ocDoc = spawnSync(process.execPath, ["src/cli/main.ts", "doctor", "--host", "opencode", "--workspace", ws], { env, encoding: "utf8" });
+            assert.equal(ocDoc.status, 0, ocDoc.stdout);
+            const ocUn = spawnSync(process.execPath, ["src/cli/main.ts", "uninstall", "--host", "opencode", "--workspace", ws, "--apply"], { env, encoding: "utf8" });
+            assert.equal(ocUn.status, 0, ocUn.stderr);
+            assert.equal(existsSync(join(ws, ".opencode", "plugins", "milestone-flow.js")), false);
+
+            const gbInst = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", "cursor", "--workspace", ws, "--principal", "owner:ci", "--host-version", "1.0.67", "--bin", fakeBin, "--apply"], { env, encoding: "utf8" });
+            assert.equal(gbInst.status, 0, gbInst.stderr);
+            assert.equal(existsSync(join(ws, ".grok", "hooks", "milestone-flow.json")), true);
+            const gbDoc = spawnSync(process.execPath, ["src/cli/main.ts", "doctor", "--host", "grokbuild", "--workspace", ws], { env, encoding: "utf8" });
+            assert.equal(gbDoc.status, 0, gbDoc.stdout);
+            const gbUn = spawnSync(process.execPath, ["src/cli/main.ts", "uninstall", "--host", "grokbuild", "--workspace", ws, "--apply"], { env, encoding: "utf8" });
+            assert.equal(gbUn.status, 0, gbUn.stderr);
           } finally {
             rmSync(root, { recursive: true, force: true });
           }

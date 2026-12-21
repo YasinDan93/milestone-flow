@@ -3,6 +3,7 @@
 // (`dsh`, `zcode`, etc.) without modifying the core reviewer engine, scheduler, or UI.
 
 import { spawnSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ObservedUsage, ReviewPacket } from '../../domain/execution/adapters.ts';
@@ -11,6 +12,7 @@ import { ProtocolError } from '../../protocol/errors.ts';
 import {
   assessClaudeAutonomousVersion,
   assessGrokAutonomousVersion,
+  assessOpenCodeAutonomousVersion,
   type AutonomousVersionAssessment,
 } from '../autonomous-version-matrix.ts';
 import { resolveWindowsSystem32Exe } from '../codex/codex-worker-parsing.ts';
@@ -73,6 +75,7 @@ export interface CliReviewerDialect {
   readonly help_argv: readonly string[];
   readonly required_help_tokens: readonly string[];
   readonly isolation_mode?: CrossOsReviewerIsolationMode;
+  readonly spawn_cwd_mode?: 'workspace' | 'scratch';
   readonly prompt_delivery: CliDialectPromptDelivery;
   readonly needs_empty_overlay_config?: boolean;
   readonly usage_mode: CliDialectUsageMode;
@@ -82,7 +85,7 @@ export interface CliReviewerDialect {
   readonly parse_output: (rawStdout: string, rawStderr: string, ctx: CliDialectLaunchContext) => CliDialectParsedOutput;
 }
 
-const BUILTIN_FIRST_PARTY_DIALECT_IDS = new Set(['claude', 'grok']);
+const BUILTIN_FIRST_PARTY_DIALECT_IDS = new Set(['claude', 'grok', 'opencode']);
 
 export function resolveEffectiveDialectIsolationMode(dialect: CliReviewerDialect): CrossOsReviewerIsolationMode {
   if (dialect.isolation_mode === 'generic_sandboxed') return 'generic_sandboxed';
@@ -343,6 +346,408 @@ export function parseToollessStreamJsonOutput(
     ok: true,
     output_text: terminal.result.trim(),
     usage: extractStreamUsage(terminal.usage, usageMode),
+    native_session_id: nativeSessionId,
+    native_turn_id: nativeTurnId,
+    observed_models: [...observedModels],
+    safety_violation: null,
+    parse_error: null,
+  };
+}
+
+const OPENCODE_FORBIDDEN_PART_TYPES = new Set([
+  'tool',
+  'tool-call',
+  'tool_call',
+  'tool-result',
+  'tool_result',
+  'tool-invocation',
+  'tool_invocation',
+  'subtask',
+  'patch',
+]);
+
+const OPENCODE_FORBIDDEN_EVENT_TYPES = new Set([
+  'tool',
+  'tool_use',
+  'tool_call',
+  'tool_result',
+  'subtask',
+  'patch',
+]);
+
+/** Strict fail-closed parser for single-step tool-less `opencode run --format json` JSONL streams.
+ * Rejects malformed JSONL, error events, any tool/subtask/patch activity, multi-step execution,
+ * non-stop finish reasons, or missing assistant text output. */
+export function parseOpenCodeToollessJsonOutput(rawStdout: string): CliDialectParsedOutput {
+  const lines = rawStdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) {
+    return {
+      ok: false,
+      output_text: '',
+      usage: null,
+      native_session_id: null,
+      native_turn_id: null,
+      observed_models: [],
+      safety_violation: null,
+      parse_error: 'Empty JSON event output from OpenCode reviewer CLI.',
+    };
+  }
+
+  const records: Record<string, unknown>[] = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          output_text: '',
+          usage: null,
+          native_session_id: null,
+          native_turn_id: null,
+          observed_models: [],
+          safety_violation: null,
+          parse_error: 'Non-object JSON line in OpenCode reviewer output.',
+        };
+      }
+      records.push(parsed as Record<string, unknown>);
+    } catch {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: null,
+        native_turn_id: null,
+        observed_models: [],
+        safety_violation: null,
+        parse_error: 'Malformed JSON line in OpenCode reviewer output.',
+      };
+    }
+  }
+
+  const textChunks: string[] = [];
+  const observedModels = new Set<string>();
+  let nativeSessionId: string | null = null;
+  let nativeTurnId: string | null = null;
+  let stepStartCount = 0;
+  let stepFinishCount = 0;
+  let finishReason: string | null = null;
+  let usage: ObservedUsage | null = null;
+
+  for (const rec of records) {
+    const violation = findForbiddenToolActivity(rec);
+    if (violation) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: violation,
+        parse_error: `Safety violation: OpenCode reviewer exposed forbidden tool/MCP activity (${violation}).`,
+      };
+    }
+
+    if (typeof rec.type === 'string' && OPENCODE_FORBIDDEN_EVENT_TYPES.has(rec.type)) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: `forbidden_opencode_event_type:${rec.type}`,
+        parse_error: `Safety violation: OpenCode reviewer emitted forbidden event type (${rec.type}).`,
+      };
+    }
+
+    const part =
+      rec.part && typeof rec.part === 'object' && !Array.isArray(rec.part)
+        ? (rec.part as Record<string, unknown>)
+        : null;
+
+    const recSessionId = typeof rec.sessionID === 'string' && rec.sessionID.trim() ? rec.sessionID.trim() : null;
+    const partSessionId = part && typeof part.sessionID === 'string' && part.sessionID.trim() ? part.sessionID.trim() : null;
+    if (recSessionId && partSessionId && recSessionId !== partSessionId) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: 'conflicting_session_id',
+        parse_error: 'OpenCode reviewer event contained conflicting top-level and part sessionID values.',
+      };
+    }
+    const evSessionId = recSessionId ?? partSessionId;
+    if (evSessionId) {
+      if (nativeSessionId === null) {
+        nativeSessionId = evSessionId;
+      } else if (evSessionId !== nativeSessionId) {
+        return {
+          ok: false,
+          output_text: '',
+          usage: null,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'conflicting_session_id',
+          parse_error: `OpenCode reviewer stream spliced multiple sessionIDs (${nativeSessionId} vs ${evSessionId}).`,
+        };
+      }
+    }
+
+    const recMessageId = typeof rec.messageID === 'string' && rec.messageID.trim() ? rec.messageID.trim() : null;
+    const partMessageId = part && typeof part.messageID === 'string' && part.messageID.trim() ? part.messageID.trim() : null;
+    if (recMessageId && partMessageId && recMessageId !== partMessageId) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: 'conflicting_message_id',
+        parse_error: 'OpenCode reviewer event contained conflicting top-level and part messageID values.',
+      };
+    }
+    const evMessageId = recMessageId ?? partMessageId;
+    if (evMessageId) {
+      if (nativeTurnId === null) {
+        nativeTurnId = evMessageId;
+      } else if (evMessageId !== nativeTurnId) {
+        return {
+          ok: false,
+          output_text: '',
+          usage: null,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'conflicting_message_id',
+          parse_error: `OpenCode reviewer stream spliced multiple messageIDs (${nativeTurnId} vs ${evMessageId}).`,
+        };
+      }
+    }
+
+    if (typeof rec.model === 'string' && rec.model.trim()) {
+      observedModels.add(rec.model.trim());
+    }
+    if (part && typeof part.model === 'string' && part.model.trim()) {
+      observedModels.add(part.model.trim());
+    }
+
+    if (part && typeof part.type === 'string' && OPENCODE_FORBIDDEN_PART_TYPES.has(part.type)) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: `forbidden_opencode_part_type:${part.type}`,
+        parse_error: `Safety violation: OpenCode reviewer emitted forbidden part type (${part.type}).`,
+      };
+    }
+    if (part && (part.reason === 'tool-calls' || part.reason === 'tool_calls')) {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: `forbidden_tool_finish_reason:${String(part.reason)}`,
+        parse_error: `Safety violation: OpenCode reviewer terminated with tool-calls reason.`,
+      };
+    }
+    if (rec.type === 'error') {
+      return {
+        ok: false,
+        output_text: '',
+        usage: null,
+        native_session_id: nativeSessionId,
+        native_turn_id: nativeTurnId,
+        observed_models: [...observedModels],
+        safety_violation: null,
+        parse_error: 'OpenCode reviewer stream emitted an error event.',
+      };
+    }
+
+    if (rec.type === 'step_start' || rec.type === 'text' || rec.type === 'step_finish') {
+      if (!evSessionId || !evMessageId) {
+        return {
+          ok: false,
+          output_text: '',
+          usage,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'missing_step_identity',
+          parse_error: `OpenCode reviewer ${String(rec.type)} event lacked required sessionID or messageID.`,
+        };
+      }
+    }
+
+    if (rec.type === 'step_start') {
+      stepStartCount += 1;
+      if (stepFinishCount > 0 || stepStartCount > 1) {
+        return {
+          ok: false,
+          output_text: '',
+          usage,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: `unexpected_step_count:${Math.max(stepStartCount, stepFinishCount)}`,
+          parse_error: 'OpenCode reviewer started more than one execution step.',
+        };
+      }
+    }
+
+    if (rec.type === 'text' && part && typeof part.text === 'string') {
+      if (stepStartCount === 0) {
+        return {
+          ok: false,
+          output_text: '',
+          usage,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'text_before_step_start',
+          parse_error: 'OpenCode reviewer emitted assistant text before step_start.',
+        };
+      }
+      if (stepFinishCount > 0) {
+        return {
+          ok: false,
+          output_text: '',
+          usage,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'post_finish_text_event',
+          parse_error: 'OpenCode reviewer emitted assistant text after step_finish.',
+        };
+      }
+      textChunks.push(part.text);
+    }
+
+    if (rec.type === 'step_finish') {
+      if (stepStartCount !== 1) {
+        return {
+          ok: false,
+          output_text: '',
+          usage,
+          native_session_id: nativeSessionId,
+          native_turn_id: nativeTurnId,
+          observed_models: [...observedModels],
+          safety_violation: 'step_finish_without_step_start',
+          parse_error: 'OpenCode reviewer emitted step_finish without a matching step_start.',
+        };
+      }
+      stepFinishCount += 1;
+      if (part && typeof part.reason === 'string') {
+        finishReason = part.reason;
+      }
+      if (part && part.tokens && typeof part.tokens === 'object' && !Array.isArray(part.tokens)) {
+        const tok = part.tokens as Record<string, unknown>;
+        const rawIn = finiteNonNegInt(tok.input);
+        const rawOut = finiteNonNegInt(tok.output);
+        const rawReas = finiteNonNegInt(tok.reasoning) ?? 0;
+        const cache =
+          tok.cache && typeof tok.cache === 'object' && !Array.isArray(tok.cache)
+            ? (tok.cache as Record<string, unknown>)
+            : null;
+        const cacheRead = cache ? finiteNonNegInt(cache.read) : null;
+        const cacheWrite = cache ? finiteNonNegInt(cache.write) : null;
+        if (rawIn !== null || rawOut !== null || cacheRead !== null || cacheWrite !== null) {
+          const inputTokens = (rawIn ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+          const outputTokens = rawOut !== null ? rawOut + rawReas : rawReas > 0 ? rawReas : null;
+          const totalTokens = outputTokens !== null ? inputTokens + outputTokens : null;
+          usage = {
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cached_input_tokens: cacheRead,
+            total_tokens: totalTokens,
+            meter_source: 'native',
+          };
+        }
+      }
+    }
+  }
+
+  if (stepStartCount !== 1) {
+    return {
+      ok: false,
+      output_text: '',
+      usage,
+      native_session_id: nativeSessionId,
+      native_turn_id: nativeTurnId,
+      observed_models: [...observedModels],
+      safety_violation: stepStartCount === 0 ? 'missing_step_start' : `unexpected_step_count:${stepStartCount}`,
+      parse_error: 'OpenCode reviewer stream lacked a single valid step_start event.',
+    };
+  }
+  if (stepFinishCount === 0) {
+    return {
+      ok: false,
+      output_text: '',
+      usage,
+      native_session_id: nativeSessionId,
+      native_turn_id: nativeTurnId,
+      observed_models: [...observedModels],
+      safety_violation: null,
+      parse_error: 'OpenCode reviewer stream lacked a terminal step_finish event.',
+    };
+  }
+  if (stepFinishCount !== 1) {
+    return {
+      ok: false,
+      output_text: '',
+      usage,
+      native_session_id: nativeSessionId,
+      native_turn_id: nativeTurnId,
+      observed_models: [...observedModels],
+      safety_violation: `unexpected_step_count:${stepFinishCount}`,
+      parse_error: `OpenCode reviewer executed unexpected step count (${stepFinishCount} !== 1).`,
+    };
+  }
+  if (finishReason !== 'stop' && finishReason !== 'end_turn') {
+    return {
+      ok: false,
+      output_text: '',
+      usage,
+      native_session_id: nativeSessionId,
+      native_turn_id: nativeTurnId,
+      observed_models: [...observedModels],
+      safety_violation: null,
+      parse_error: `OpenCode reviewer ended with non-stop reason (${String(finishReason)}).`,
+    };
+  }
+
+  const combined = textChunks.join('').trim();
+  if (!combined) {
+    return {
+      ok: false,
+      output_text: '',
+      usage,
+      native_session_id: nativeSessionId,
+      native_turn_id: nativeTurnId,
+      observed_models: [...observedModels],
+      safety_violation: null,
+      parse_error: 'OpenCode reviewer stream contained no assistant text.',
+    };
+  }
+
+  return {
+    ok: true,
+    output_text: combined,
+    usage,
     native_session_id: nativeSessionId,
     native_turn_id: nativeTurnId,
     observed_models: [...observedModels],
@@ -703,9 +1108,92 @@ export const GROK_REVIEWER_DIALECT: CliReviewerDialect = {
   parse_output: (rawStdout) => parseToollessStreamJsonOutput(rawStdout, 'inclusive_input'),
 };
 
+export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
+  id: 'opencode',
+  default_adapter_id: 'opencode-cli-reviewer',
+  family: 'opencode',
+  display_name: 'OpenCode CLI Independent Read-Only Reviewer',
+  display_name_zh: 'OpenCode CLI 独立只读审核器',
+  default_model: 'anthropic/claude-sonnet-4-6',
+  models: [
+    { id: 'anthropic/claude-sonnet-4-6', label: 'Anthropic Claude Sonnet 4.6 (via OpenCode)', label_zh: 'Anthropic Claude Sonnet 4.6（via OpenCode）' },
+    { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）' },
+    { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）' },
+  ],
+  binary_names: ['opencode'],
+  extra_search_paths: () => [
+    join(homedir(), '.opencode', 'bin', 'opencode'),
+    join(homedir(), '.local', 'bin', 'opencode'),
+    '/opt/homebrew/bin/opencode',
+    '/usr/local/bin/opencode',
+  ],
+  version_argv: ['--version'],
+  help_argv: ['run', '--help'],
+  required_help_tokens: ['--format', '--model'],
+  isolation_mode: 'toolless_first_party',
+  spawn_cwd_mode: 'scratch',
+  prompt_delivery: 'stdin',
+  usage_mode: 'anthropic_distinct',
+  assess_version: assessOpenCodeAutonomousVersion,
+  build_env: (ctx) => {
+    const out: NodeJS.ProcessEnv = {
+      ...ctx.base_env,
+      OPENCODE_PURE: '1',
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+      OPENCODE_DISABLE_CLAUDE_CODE: '1',
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
+      OPENCODE_PERMISSION: '{"*":"deny"}',
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        $schema: 'https://opencode.ai/config.json',
+        permission: { '*': 'deny' },
+        mcp: {},
+        plugin: [],
+        autoupdate: false,
+      }),
+    };
+    delete out.OPENCODE_CONFIG;
+    delete out.OPENCODE_TUI_CONFIG;
+    // Preserve XDG_DATA_HOME / XDG_CACHE_HOME for auth.json while isolating config directories
+    // so global or candidate plugins/MCPs/AGENTS.md cannot execute or merge into the reviewer.
+    for (const key of ['XDG_DATA_HOME', 'XDG_CACHE_HOME'] as const) {
+      const v = process.env[key];
+      if (typeof v === 'string' && v.length > 0 && !v.includes('\0') && !v.includes('\n') && !v.includes('\r')) {
+        out[key] = v;
+      }
+    }
+    if (ctx.scratch_dir) {
+      const ocConfigDir = join(ctx.scratch_dir, 'opencode-config');
+      const xdgConfigDir = join(ctx.scratch_dir, 'xdg-config');
+      mkdirSync(ocConfigDir, { recursive: true, mode: 0o700 });
+      mkdirSync(xdgConfigDir, { recursive: true, mode: 0o700 });
+      out.OPENCODE_CONFIG_DIR = ocConfigDir;
+      out.XDG_CONFIG_HOME = xdgConfigDir;
+    } else {
+      delete out.OPENCODE_CONFIG_DIR;
+      delete out.XDG_CONFIG_HOME;
+    }
+    return out;
+  },
+  build_argv: (packet, ctx) => {
+    const argv: string[] = ['run', '--format', 'json'];
+    const model = packet.model ?? ctx.default_model;
+    if (model && model !== 'default' && model !== 'auto') {
+      argv.push('--model', model);
+    }
+    if (packet.reasoning_effort && ctx.help_output.includes('--variant')) {
+      argv.push('--variant', packet.reasoning_effort);
+    }
+    return argv;
+  },
+  parse_output: (rawStdout) => parseOpenCodeToollessJsonOutput(rawStdout),
+};
+
 const DIALECT_REGISTRY = new Map<string, CliReviewerDialect>([
   [CLAUDE_REVIEWER_DIALECT.id, CLAUDE_REVIEWER_DIALECT],
   [GROK_REVIEWER_DIALECT.id, GROK_REVIEWER_DIALECT],
+  [OPENCODE_REVIEWER_DIALECT.id, OPENCODE_REVIEWER_DIALECT],
 ]);
 
 /** Register a custom CLI reviewer dialect (e.g., `dsh`, `zcode`) dynamically at startup without editing core code.

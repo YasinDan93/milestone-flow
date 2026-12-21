@@ -146,6 +146,13 @@ const GROK_MODELS: AdapterModelOption[] = [
   { id: 'grok-4.20-0309-reasoning', label: 'Grok 4.20 Reasoning', label_zh: 'Grok 4.20 Reasoning（推理版）', supported_efforts: GROK_EFFORTS, default_effort: 'high' },
 ];
 
+const OPENCODE_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high'];
+const OPENCODE_MODELS: AdapterModelOption[] = [
+  { id: 'anthropic/claude-sonnet-4-6', label: 'Anthropic Claude Sonnet 4.6 (via OpenCode)', label_zh: 'Anthropic Claude Sonnet 4.6（via OpenCode）', supported_efforts: OPENCODE_EFFORTS, default_effort: 'medium' },
+  { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）', supported_efforts: OPENCODE_EFFORTS, default_effort: 'medium' },
+  { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）', supported_efforts: OPENCODE_EFFORTS, default_effort: 'medium' },
+];
+
 // Aligned directly with Antigravity (`agy 1.6.0`) `agy models` & `--effort (none|low|medium|high|xhigh|max)`.
 const AGY_GEMINI_MODELS: AdapterModelOption[] = [
   { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', label_zh: 'Gemini 4 Neon (XHigh · 深度架构/复杂修复)', supported_efforts: AGY_EFFORTS, default_effort: 'xhigh' },
@@ -243,6 +250,16 @@ export const ADAPTER_MODEL_CATALOG: readonly AdapterCatalogEntry[] = [
     default_model: 'grok-4.7',
     default_efforts: GROK_EFFORTS,
     models: GROK_MODELS,
+  },
+  {
+    adapter_id: 'opencode-cli-reviewer',
+    family: 'opencode',
+    role_kind: 'reviewer',
+    label: 'OpenCode CLI Reviewer (Read-Only)',
+    label_zh: 'OpenCode CLI 审核器（只读隔离）',
+    default_model: 'anthropic/claude-sonnet-4-6',
+    default_efforts: OPENCODE_EFFORTS,
+    models: OPENCODE_MODELS,
   },
   {
     adapter_id: 'host-self',

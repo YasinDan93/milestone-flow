@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -11,7 +12,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/;
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 const CACHE_FILENAME = 'cli-model-catalog-cache.json';
 const LIVE_CLI_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for live `models` subcommands unless forced
 const MAX_BINARY_SCAN_BYTES = 1024 * 1024 * 1024; // 1 GiB safety guard (handles Bun/Rust SEA binaries > 300 MiB)
@@ -71,7 +72,12 @@ function canonicalEffortOrder(efforts: Iterable<string>): ReasoningEffort[] {
 function sanitizeModelId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || !MODEL_ID_RE.test(trimmed)) return null;
+  if (!trimmed || trimmed.includes('..') || !MODEL_ID_RE.test(trimmed)) return null;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return null;
+  if (trimmed.includes('/')) {
+    const segs = trimmed.split('/');
+    if (segs.some((s) => s.length === 0 || s === '.' || s === '..')) return null;
+  }
   return trimmed;
 }
 
@@ -88,6 +94,7 @@ export function cliFamilyForAdapterId(adapterId: string): string {
   if (id.startsWith('agy')) return 'agy';
   if (id.startsWith('claude')) return 'claude';
   if (id.startsWith('grok')) return 'grok';
+  if (id.startsWith('opencode')) return 'opencode';
   return id.replace(/-reviewer$/, '') || 'other';
 }
 
@@ -172,13 +179,28 @@ async function runBoundedCliCommand(
   executablePath: string,
   args: string[],
   timeoutMs: number,
+  options?: {
+    cwd?: string;
+    extraEnv?: NodeJS.ProcessEnv;
+    stripEnvKeys?: readonly string[];
+  },
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   try {
+    const childEnv = buildSanitizedChildEnv();
+    if (options?.stripEnvKeys) {
+      for (const k of options.stripEnvKeys) {
+        delete childEnv[k];
+      }
+    }
+    if (options?.extraEnv) {
+      Object.assign(childEnv, options.extraEnv);
+    }
     const res = await execFileAsync(executablePath, args, {
+      ...(options?.cwd ? { cwd: options.cwd } : {}),
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
       encoding: 'utf8',
-      env: buildSanitizedChildEnv(),
+      env: childEnv,
     });
     return { ok: true, stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
   } catch (err) {
@@ -618,6 +640,42 @@ function discoverGrokModelsFromFile(
   return { sha256, ...finalized };
 }
 
+/** Parse `opencode models` stdout (`provider/model` per line, 0 model calls). */
+export function parseOpenCodeModelsStdout(
+  stdout: string,
+  efforts: ReasoningEffort[],
+): DiscoveredCliModelOption[] {
+  const seen = new Set<string>();
+  const models: DiscoveredCliModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      continue;
+    }
+    const token = trimmed.split(/\s+/)[0] ?? '';
+    if (!token.includes('/')) continue;
+    const segments = token.split('/');
+    if (
+      segments.length < 2 ||
+      segments[0]!.includes(':') ||
+      segments.some((s) => s.length === 0 || s === '.' || s === '..')
+    ) {
+      continue;
+    }
+    const id = sanitizeModelId(token);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: id,
+      label_zh: id,
+      supported_efforts: efforts,
+      default_effort: efforts.includes('medium') ? 'medium' : efforts[0] ?? null,
+    });
+  }
+  return models;
+}
+
 /** Parse generic third-party CLI `models` stdout (tabular `id\tlabel` or bullet `- id`). */
 export function parseGenericModelsStdout(stdout: string, efforts: ReasoningEffort[]): DiscoveredCliModelOption[] {
   const seen = new Set<string>();
@@ -740,6 +798,52 @@ export async function discoverCliFamilyCatalog(input: {
       models: streamed.models,
       discovered_at: now,
     };
+  }
+
+  if (family === 'opencode') {
+    const sha = computeFileSha256(executablePath);
+    const scratchDir = realpathSync(mkdtempSync(join(tmpdir(), 'mf-oc-models-')));
+    try {
+      const ocConfigDir = join(scratchDir, 'opencode-config');
+      const xdgConfigDir = join(scratchDir, 'xdg-config');
+      mkdirSync(ocConfigDir, { recursive: true, mode: 0o700 });
+      mkdirSync(xdgConfigDir, { recursive: true, mode: 0o700 });
+      const ocRunOpts = {
+        cwd: scratchDir,
+        stripEnvKeys: ['OPENCODE_CONFIG', 'OPENCODE_TUI_CONFIG'],
+        extraEnv: {
+          OPENCODE_PURE: '1',
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+          OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+          OPENCODE_DISABLE_CLAUDE_CODE: '1',
+          OPENCODE_DISABLE_AUTOUPDATE: '1',
+          OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
+          OPENCODE_CONFIG_DIR: ocConfigDir,
+          XDG_CONFIG_HOME: xdgConfigDir,
+        },
+      };
+      const [helpRes, modelsRes] = await Promise.all([
+        runBoundedCliCommand(executablePath, ['run', '--help'], 4000, ocRunOpts),
+        runBoundedCliCommand(executablePath, ['models'], 6000, ocRunOpts),
+      ]);
+      const helpEfforts = parseEffortLevelsFromHelpText(`${helpRes.stdout}\n${helpRes.stderr}`);
+      const efforts: ReasoningEffort[] = helpEfforts.length > 0 ? helpEfforts : ['low', 'medium', 'high'];
+      const models = parseOpenCodeModelsStdout(modelsRes.stdout, efforts);
+      if (models.length === 0) return null;
+      return {
+        family: 'opencode',
+        executable_path: executablePath,
+        executable_sha256: sha,
+        observed_version: observedVersion,
+        source: 'opencode_models_cli',
+        default_model: models[0]!.id,
+        default_efforts: efforts,
+        models,
+        discovered_at: now,
+      };
+    } finally {
+      try { rmSync(scratchDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
   }
 
   // Generic future CLI discovery (`--help` effort levels + optional `models` subcommand)

@@ -6,7 +6,7 @@
 // surface check, while failing closed on out-of-range versions, silent downgrades, path changes, or
 // runtime circuit-breaker revocations.
 
-export type AutonomousAdapterFamily = 'agy' | 'codex' | 'claude' | 'grok';
+export type AutonomousAdapterFamily = 'agy' | 'codex' | 'claude' | 'grok' | 'opencode';
 
 export interface ParsedAutonomousVersion {
   readonly canonical: string;
@@ -60,6 +60,12 @@ export const GROK_AUTONOMOUS_VERSION_MATRIX_REVISION = 'mf-grok-autonomous-matri
 export const GROK_AUTONOMOUS_COMPATIBLE_RANGE = '>= 1.0.67 and < 2.0.0';
 export const GROK_AUTONOMOUS_VERIFIED_VERSIONS: readonly string[] = Object.freeze([
   '1.0.67',
+]);
+
+export const OPENCODE_AUTONOMOUS_VERSION_MATRIX_REVISION = 'mf-opencode-autonomous-matrix-2026-12-20-v1';
+export const OPENCODE_AUTONOMOUS_COMPATIBLE_RANGE = '>= 1.0.0 and < 2.0.0';
+export const OPENCODE_AUTONOMOUS_VERIFIED_VERSIONS: readonly string[] = Object.freeze([
+  '1.0.0',
 ]);
 
 function parseStrictUint(part: string): number | null {
@@ -227,6 +233,33 @@ export function parseGrokAutonomousVersion(raw: unknown): ParsedAutonomousVersio
   };
 }
 
+/** Parse a strict `MAJOR.MINOR.PATCH` version for OpenCode CLI (`opencode --version`),
+ * accepting optional leading `opencode-cli `, `opencode `, or `v`. */
+export function parseOpenCodeAutonomousVersion(raw: unknown): ParsedAutonomousVersion | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\r') || trimmed.includes('\n')) {
+    return null;
+  }
+  let core = stripOptionalPrefix(trimmed, ['opencode-cli ', 'opencode ']);
+  if ((core.startsWith('v') || core.startsWith('V')) && core.length > 1) {
+    core = core.slice(1);
+  }
+  const parts = core.split('.');
+  if (parts.length !== 3) return null;
+  const major = parseStrictUint(parts[0]!);
+  const minor = parseStrictUint(parts[1]!);
+  const patch = parseStrictUint(parts[2]!);
+  if (major === null || minor === null || patch === null) return null;
+  return {
+    canonical: `${major}.${minor}.${patch}`,
+    major,
+    minor,
+    patch,
+    alpha: null,
+  };
+}
+
 export function parseAutonomousVersion(
   adapter: AutonomousAdapterFamily,
   raw: unknown,
@@ -234,6 +267,7 @@ export function parseAutonomousVersion(
   if (adapter === 'agy') return parseAgyAutonomousVersion(raw);
   if (adapter === 'codex') return parseCodexAutonomousVersion(raw);
   if (adapter === 'claude') return parseClaudeAutonomousVersion(raw);
+  if (adapter === 'opencode') return parseOpenCodeAutonomousVersion(raw);
   return parseGrokAutonomousVersion(raw);
 }
 
@@ -337,6 +371,21 @@ export function assessGrokAutonomousVersion(raw: unknown): AutonomousVersionAsse
   };
 }
 
+/** Assess whether an OpenCode CLI version is inside the autonomous compatible range (`>= 1.0.0 and < 2.0.0`). */
+export function assessOpenCodeAutonomousVersion(raw: unknown): AutonomousVersionAssessment {
+  const parsed = parseOpenCodeAutonomousVersion(raw);
+  const supported = Boolean(parsed && parsed.major === 1);
+  return {
+    adapter: 'opencode',
+    matrixRevision: OPENCODE_AUTONOMOUS_VERSION_MATRIX_REVISION,
+    compatibleRange: OPENCODE_AUTONOMOUS_COMPATIBLE_RANGE,
+    verifiedVersions: OPENCODE_AUTONOMOUS_VERIFIED_VERSIONS,
+    status: supported ? 'supported' : 'unsupported',
+    version: parsed ? parsed.canonical : null,
+    parsed,
+  };
+}
+
 export function assessAutonomousVersion(
   adapter: AutonomousAdapterFamily,
   raw: unknown,
@@ -344,6 +393,7 @@ export function assessAutonomousVersion(
   if (adapter === 'agy') return assessAgyAutonomousVersion(raw);
   if (adapter === 'codex') return assessCodexAutonomousVersion(raw);
   if (adapter === 'claude') return assessClaudeAutonomousVersion(raw);
+  if (adapter === 'opencode') return assessOpenCodeAutonomousVersion(raw);
   return assessGrokAutonomousVersion(raw);
 }
 

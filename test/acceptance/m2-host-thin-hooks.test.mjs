@@ -25,6 +25,10 @@ import { MF_AGY_CONTEXT_PREFIX, MF_AGY_SUPERSEDE_NOTICE } from '../../src/host/a
 import { runClaudeHookEntry } from '../../src/host/claude-code/hook-entry.ts';
 import { parseClaudeFailureError } from '../../src/host/claude-code/tool-event-mapper.ts';
 import { runCodexHookEntry } from '../../src/host/codex/hook-entry.ts';
+import { runGrokBuildHookEntry } from '../../src/host/grokbuild/hook-entry.ts';
+import { assessGrokBuildVersion } from '../../src/host/grokbuild/version-matrix.ts';
+import { runOpenCodeHookEntry } from '../../src/host/opencode/hook-entry.ts';
+import { assessOpenCodeVersion } from '../../src/host/opencode/version-matrix.ts';
 import { setWorkspaceHostGrant } from '../../src/host/shared/workspace-runtime.ts';
 import { foundationMigration, initializeDatabase } from '../../src/storage/project-store.ts';
 import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
@@ -587,6 +591,618 @@ test('HOST-AGY-01: AGY thin hook enforces protojson, fingerprint dedup, single s
   }
 });
 
+test('HOST-OPENCODE-01: OpenCode thin hook enforces fail-closed config/version/exit-code, migrates legacy 3-host SQLite table, and logs zero plaintext', () => {
+  const sb = createSandboxRoot();
+  try {
+    // Version range boundaries (>= 1.0.0 and < 2.0.0)
+    for (const v of ['1.0.0', '1.0.1', '1.25.3']) {
+      assert.equal(assessOpenCodeVersion(v).status, 'supported', `expected ${v} supported`);
+    }
+    for (const v of ['0.9.9', '2.0.0', '1.0', '1.0.0-beta', 'v1.0.0', '01.0.0', '1.0.0 ', '', null, 1]) {
+      assert.equal(assessOpenCodeVersion(v).status, 'unsupported', `expected ${JSON.stringify(v)} unsupported`);
+    }
+
+    const auditLog = join(sb.logDir, 'opencode.jsonl');
+    const cfgPath = join(sb.cfgDir, 'opencode.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: sb.workspace,
+        authenticatedPrincipal: 'owner:local',
+        opencodeVersion: '1.2.3',
+        auditLog,
+        storageRoot: sb.mfHome,
+      }),
+    );
+
+    // Blank workspace: zero writes & empty stdout
+    const blankRes = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'experimental.chat.system.transform',
+        sessionID: 'oc-sess-1',
+        cwd: sb.workspace,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(blankRes.exitCode, 0);
+    assert.equal(blankRes.stderr, '');
+    assert.equal(blankRes.stdout, '');
+    assert.equal(blankRes.reason, 'no_authorized_project');
+    assert.equal(existsSync(join(sb.workspace, '.milestone-flow')), false);
+
+    // Seed authorized project with a LEGACY 3-host host_command_observations table + existing row
+    const { dbPath, projectId } = seedAuthorizedProject(sb.workspace, 'owner:local');
+    const dbLegacy = openCompatSqlite(dbPath, { readonly: false });
+    dbLegacy.exec(`
+      CREATE TABLE host_command_observations (
+        observation_id TEXT PRIMARY KEY NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        host TEXT NOT NULL CHECK(host IN ('claude_code', 'codex', 'agy')),
+        project_id TEXT NOT NULL,
+        run_id TEXT,
+        attempt_id TEXT,
+        command_sha256 TEXT NOT NULL,
+        exit_code INTEGER NOT NULL,
+        output_excerpt TEXT NOT NULL,
+        content_digest TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      ) STRICT;
+    `);
+    dbLegacy
+      .prepare(
+        `INSERT INTO host_command_observations(
+          observation_id, event_id, host, project_id, run_id, attempt_id,
+          command_sha256, exit_code, output_excerpt, content_digest, recorded_at)
+         VALUES('obs-legacy-1','claude_code:s0:p0:c0','claude_code',?,NULL,NULL,'sha256:00',0,'legacy-ok','sha256:11','2026-12-01T00:00:00.000Z')`,
+      )
+      .run(projectId);
+    dbLegacy.close();
+
+    // Context injection via experimental.chat.system.transform and session.context
+    const ctxRes = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'experimental.chat.system.transform',
+        sessionID: 'oc-sess-1',
+        cwd: sb.workspace,
+        prompt: 'OC_SECRET_PROMPT_NEVER_ECHO',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ctxRes.exitCode, 0);
+    assert.equal(ctxRes.stderr, '');
+    assert.equal(ctxRes.reason, 'injected');
+    assert.ok(ctxRes.deliveryId && ctxRes.deliveryId.startsWith('dlv-mf-opencode-'));
+    const ctxJson = JSON.parse(ctxRes.stdout);
+    assert.ok(ctxJson.additionalContext.includes('[milestone-flow]'));
+    assert.equal(ctxJson.additionalContext.includes('OC_SECRET_PROMPT_NEVER_ECHO'), false);
+
+    const ctxRes2 = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'session.context',
+        sessionID: 'oc-sess-1',
+        messageID: 'msg-2',
+        directory: sb.workspace,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ctxRes2.reason, 'injected');
+    assert.notEqual(ctxRes2.deliveryId, ctxRes.deliveryId);
+
+    // tool.execute.after migrates legacy 3-host table atomically, preserves old row, records opencode row
+    const toolOk = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc-sess-1',
+        callID: 'oc-call-1',
+        tool: 'bash',
+        cwd: sb.workspace,
+        args: { command: 'npm test -- --secret-arg=OC_CMD_SECRET' },
+        output: 'OC_OUTPUT_SECRET_OK',
+        metadata: { exit: 0, output: 'OC_OUTPUT_SECRET_OK' },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(toolOk.exitCode, 0);
+    assert.equal(toolOk.reason, 'recorded');
+    assert.ok(toolOk.observationId);
+
+    // Idempotent replay vs conflict
+    const toolReplay = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc-sess-1',
+        callID: 'oc-call-1',
+        tool: 'bash',
+        cwd: sb.workspace,
+        args: { command: 'npm test -- --secret-arg=OC_CMD_SECRET' },
+        output: 'OC_OUTPUT_SECRET_OK',
+        metadata: { exit: 0 },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(toolReplay.reason, 'already_recorded');
+    assert.equal(toolReplay.observationId, toolOk.observationId);
+
+    const toolConflict = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc-sess-1',
+        callID: 'oc-call-1',
+        tool: 'bash',
+        cwd: sb.workspace,
+        args: { command: 'npm test -- --secret-arg=OC_CMD_SECRET' },
+        output: 'DIFFERENT_OUTPUT',
+        metadata: { exit: 1 },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(toolConflict.reason, 'observation_conflict');
+
+    // Non-zero exit code + relative in-workspace workdir
+    const toolFail = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc-sess-1',
+        callID: 'oc-call-2',
+        tool: 'Shell',
+        cwd: sb.workspace,
+        args: { command: 'exit 17', workdir: '.' },
+        metadata: { exit: 17, output: 'failed-17' },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(toolFail.reason, 'recorded');
+
+    // Fail-closed rejections: missing exit code, invalid primary exit code (not masked by fallback),
+    // non-shell tool, background, interrupted, timeout, cwd outside workspace, workdir escaping workspace
+    for (const [label, payload, expectedReason] of [
+      ['missing exit', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c3', tool: 'bash', cwd: sb.workspace, args: { command: 'echo hi' }, output: 'hi', metadata: {} }, 'exit_code_unavailable'],
+      ['invalid primary exit not masked', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c4', tool: 'bash', cwd: sb.workspace, args: { command: 'echo hi' }, exit: 0, metadata: { exit: -1 } }, 'exit_code_unavailable'],
+      ['non-shell tool', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c5', tool: 'read', cwd: sb.workspace, args: { command: 'echo hi' }, metadata: { exit: 0 } }, 'unsupported_tool'],
+      ['background', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c6', tool: 'bash', cwd: sb.workspace, args: { command: 'sleep 1', background: true }, metadata: { exit: 0 } }, 'background_command'],
+      ['interrupted', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c7', tool: 'bash', cwd: sb.workspace, args: { command: 'sleep 1' }, metadata: { exit: 130, interrupted: true } }, 'interrupted'],
+      ['bash timeout', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c7b', tool: 'bash', cwd: sb.workspace, args: { command: 'sleep 99' }, metadata: { exit: 124, timeout: true } }, 'interrupted'],
+      ['top-level timeout', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c7c', tool: 'bash', cwd: sb.workspace, args: { command: 'sleep 99' }, exit: 124, timeout: true }, 'interrupted'],
+      ['conflicting metadata vs top-level exit', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c7d', tool: 'bash', cwd: sb.workspace, args: { command: 'echo hi' }, exit: 0, metadata: { exit: 2 } }, 'exit_code_unavailable'],
+      ['outside cwd', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c8', tool: 'bash', cwd: sb.root, args: { command: 'ls' }, metadata: { exit: 0 } }, 'cwd_outside_workspace'],
+      ['outside args.workdir relative', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c9', tool: 'bash', cwd: sb.workspace, args: { command: 'ls', workdir: '..' }, metadata: { exit: 0 } }, 'cwd_outside_workspace'],
+      ['outside args.workdir absolute', { event: 'tool.execute.after', sessionID: 'oc-sess-1', callID: 'c10', tool: 'bash', cwd: sb.workspace, args: { command: 'ls', workdir: sb.root }, metadata: { exit: 0 } }, 'cwd_outside_workspace'],
+    ]) {
+      const r = runOpenCodeHookEntry({
+        argv: ['--config', cfgPath],
+        stdinText: JSON.stringify(payload),
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(r.exitCode, 0, label);
+      assert.equal(r.reason, expectedReason, label);
+    }
+
+    // Verify legacy row preserved + 2 opencode rows stored
+    const dbCheck = openCompatSqlite(dbPath, { readonly: true });
+    const rows = dbCheck
+      .prepare('SELECT host, exit_code, event_id FROM host_command_observations ORDER BY event_id ASC')
+      .all();
+    dbCheck.close();
+    assert.deepEqual(rows, [
+      { host: 'claude_code', exit_code: 0, event_id: 'claude_code:s0:p0:c0' },
+      { host: 'opencode', exit_code: 0, event_id: 'opencode:oc-sess-1:oc-call-1' },
+      { host: 'opencode', exit_code: 17, event_id: 'opencode:oc-sess-1:oc-call-2' },
+    ]);
+
+    // Revoked grant blocks context & observation
+    const dbRevoke = openCompatSqlite(dbPath, { readonly: false });
+    setWorkspaceHostGrant(dbRevoke, { principal: 'owner:local', status: 'revoked' });
+    dbRevoke.close();
+    const revRes = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({ event: 'experimental.chat.system.transform', sessionID: 'oc-sess-1', cwd: sb.workspace }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(revRes.reason, 'grant_revoked');
+    assert.equal(revRes.stdout, '');
+
+    // Zero plaintext leakage in audit log
+    const auditText = readFileSync(auditLog, 'utf8');
+    assert.equal(auditText.includes('OC_SECRET_PROMPT_NEVER_ECHO'), false);
+    assert.equal(auditText.includes('OC_CMD_SECRET'), false);
+    assert.equal(auditText.includes('OC_OUTPUT_SECRET_OK'), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('HOST-GROKBUILD-01: Grok Build / Cursor thin hook normalizes real snake_case + PascalCase + camelCase payloads, enforces fail-closed exit-code/workspace, and logs zero plaintext', () => {
+  const sb = createSandboxRoot();
+  try {
+    // Version range boundaries (>= 1.0.0 and < 2.0.0)
+    for (const v of ['1.0.0', '1.0.67', '1.9.9']) {
+      assert.equal(assessGrokBuildVersion(v).status, 'supported', `expected ${v} supported`);
+    }
+    for (const v of ['0.9.9', '2.0.0', '1.0', '1.0.67-beta', 'v1.0.67', '1.0.67 ', '', null, 1]) {
+      assert.equal(assessGrokBuildVersion(v).status, 'unsupported', `expected ${JSON.stringify(v)} unsupported`);
+    }
+
+    const auditLog = join(sb.logDir, 'grokbuild.jsonl');
+    const cfgPath = join(sb.cfgDir, 'grokbuild.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: sb.workspace,
+        authenticatedPrincipal: 'owner:local',
+        grokBuildVersion: '1.0.67',
+        auditLog,
+        storageRoot: sb.mfHome,
+      }),
+    );
+
+    // Blank workspace: legacy Cursor sessionStart returns no_authorized_project with zero writes
+    const blankRes = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hook_event_name: 'sessionStart',
+        conversation_id: 'cur-blank-1',
+        workspace_roots: [sb.workspace],
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(blankRes.exitCode, 0);
+    assert.equal(blankRes.stdout, '');
+    assert.equal(blankRes.reason, 'no_authorized_project');
+    assert.equal(existsSync(join(sb.workspace, '.milestone-flow')), false);
+
+    const { dbPath } = seedAuthorizedProject(sb.workspace, 'owner:local');
+
+    // 1. Real Grok Build user_prompt_submit (snake_case hookEventName + PascalCase hook_event_name)
+    //    is recognized (not unsupported_event) and stays quiet because Grok discards allow stdout.
+    const gbPromptReal = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'user_prompt_submit',
+        hook_event_name: 'UserPromptSubmit',
+        sessionId: 'gb-sess-1',
+        cwd: sb.workspace,
+        workspaceRoot: sb.workspace,
+        prompt: 'GB_SECRET_PROMPT_DO_NOT_ECHO',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbPromptReal.exitCode, 0);
+    assert.equal(gbPromptReal.event, 'UserPromptSubmit');
+    assert.equal(gbPromptReal.stdout, '');
+    assert.equal(gbPromptReal.reason, 'context_injection_unsupported_by_host');
+
+    // Env-only snake_case fallback GROK_HOOK_EVENT=user_prompt_submit
+    const gbPromptEnv = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({ prompt: 'GB_SECRET_PROMPT_DO_NOT_ECHO' }),
+      env: {
+        ...sb.env,
+        GROK_HOOK_EVENT: 'user_prompt_submit',
+        GROK_SESSION_ID: 'gb-sess-env-1',
+        GROK_WORKSPACE_ROOT: sb.workspace,
+      },
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbPromptEnv.exitCode, 0);
+    assert.equal(gbPromptEnv.event, 'UserPromptSubmit');
+    assert.equal(gbPromptEnv.stdout, '');
+    assert.equal(gbPromptEnv.reason, 'context_injection_unsupported_by_host');
+
+    // 2. Legacy Cursor sessionStart injects additional_context; beforeSubmitPrompt stays quiet
+    const cursorStart = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hook_event_name: 'sessionStart',
+        conversation_id: 'cur-conv-1',
+        workspace_roots: [sb.workspace],
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(cursorStart.reason, 'injected');
+    assert.ok(JSON.parse(cursorStart.stdout).additional_context.includes('[milestone-flow]'));
+
+    const cursorPrompt = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hook_event_name: 'beforeSubmitPrompt',
+        conversation_id: 'cur-conv-1',
+        generation_id: 'cur-gen-1',
+        workspace_roots: [sb.workspace],
+        prompt: 'CURSOR_SECRET_PROMPT',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(cursorPrompt.exitCode, 0);
+    assert.equal(cursorPrompt.stdout, '');
+    assert.equal(cursorPrompt.reason, 'context_injection_unsupported_by_host');
+
+    // 3. Real Grok Build PostToolUse wire format (hookEventName="post_tool_use", toolName="run_terminal_command",
+    //    toolResult={ type:"Bash", exit_code, output_for_prompt }) for BOTH exit 0 and non-zero exit 7!
+    const gbToolOk = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'post_tool_use',
+        hook_event_name: 'PostToolUse',
+        sessionId: 'gb-sess-1',
+        toolUseId: 'call-gb-1',
+        toolName: 'run_terminal_command',
+        cwd: sb.workspace,
+        workspaceRoot: sb.workspace,
+        toolInput: { command: 'echo GB_CMD_SECRET' },
+        toolResult: {
+          type: 'Bash',
+          command: 'echo GB_CMD_SECRET',
+          exit_code: 0,
+          output_for_prompt: 'GB_STDOUT_SECRET',
+        },
+        toolResultTruncated: false,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbToolOk.exitCode, 0);
+    assert.equal(gbToolOk.event, 'PostToolUse');
+    assert.equal(gbToolOk.reason, 'recorded');
+
+    // Non-zero exit 7 delivered via Grok Build post_tool_use (snake_case hookEventName only!)
+    const gbToolNonZeroPost = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'post_tool_use',
+        sessionId: 'gb-sess-1',
+        toolUseId: 'call-gb-2',
+        toolName: 'run_terminal_command',
+        cwd: sb.workspace,
+        workspaceRoot: sb.workspace,
+        toolInput: { command: 'npm run lint' },
+        toolResult: {
+          type: 'Bash',
+          command: 'npm run lint',
+          exit_code: 7,
+          output_for_prompt: 'GB_FAIL_7_SECRET',
+        },
+        toolResultTruncated: false,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbToolNonZeroPost.exitCode, 0);
+    assert.equal(gbToolNonZeroPost.event, 'PostToolUse');
+    assert.equal(gbToolNonZeroPost.reason, 'recorded');
+
+    // Real Grok Build post_tool_use_failure with Exit code error string
+    const gbToolFailure = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'post_tool_use_failure',
+        hook_event_name: 'PostToolUseFailure',
+        sessionId: 'gb-sess-1',
+        promptId: 'p1',
+        toolUseId: 'call-gb-3',
+        toolName: 'run_terminal_command',
+        cwd: sb.workspace,
+        toolInput: { command: 'npm run typecheck' },
+        is_interrupt: false,
+        error: 'Exit code 9\ntypecheck failed',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(gbToolFailure.exitCode, 0);
+    assert.equal(gbToolFailure.event, 'PostToolUseFailure');
+    assert.equal(gbToolFailure.reason, 'recorded');
+
+    // Legacy Cursor afterShellExecution WITH explicit exit code records & replays idempotently
+    const cursorShell = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hook_event_name: 'afterShellExecution',
+        conversation_id: 'cur-conv-1',
+        generation_id: 'cur-shell-1',
+        workspace_roots: [sb.workspace],
+        command: 'node --test',
+        output: 'CURSOR_SHELL_OUTPUT_SECRET',
+        exit: 0,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(cursorShell.reason, 'recorded');
+
+    const cursorShellReplay = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hook_event_name: 'afterShellExecution',
+        conversation_id: 'cur-conv-1',
+        generation_id: 'cur-shell-1',
+        workspace_roots: [sb.workspace],
+        command: 'node --test',
+        output: 'CURSOR_SHELL_OUTPUT_SECRET',
+        exit: 0,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(cursorShellReplay.reason, 'already_recorded');
+    assert.equal(cursorShellReplay.observationId, cursorShell.observationId);
+
+    // Fail-closed rejections: conflicting event names, truncated >128KiB string toolResult without exit_code,
+    // missing exit_code on PostToolUse (never fabricate 0!), pre_formatted background shell, toolInput.cwd escape,
+    // standard Cursor afterShellExecution lacking exit code, exit 0 on PostToolUseFailure, unsupported tool.
+    for (const [label, payload, expectedReason] of [
+      ['conflicting event headers', { hookEventName: 'post_tool_use', hook_event_name: 'UserPromptSubmit', sessionId: 's1', toolUseId: 't0', cwd: sb.workspace }, 'unsupported_event'],
+      ['multi-root workspace_roots', { hook_event_name: 'sessionStart', conversation_id: 'c1', workspace_roots: [sb.workspace, sb.root] }, 'cwd_outside_workspace'],
+      ['invalid cwd not masked by workspace_roots', { hook_event_name: 'sessionStart', conversation_id: 'c1', cwd: sb.root, workspace_roots: [sb.workspace] }, 'cwd_outside_workspace'],
+      ['toolInput.cwd escape relative', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-cwd1', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'ls', cwd: '..' }, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' } }, 'cwd_outside_workspace'],
+      ['toolInput.cwd escape absolute', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-cwd2', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'ls', cwd: sb.root }, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' } }, 'cwd_outside_workspace'],
+      ['truncated >128KiB toolResult string fails closed', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-trunc', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'cat big' }, toolResult: 'huge text output', toolResultTruncated: true }, 'exit_code_unavailable'],
+      ['truncated toolInput fails closed (P2-02)', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-intrunc', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'echo abc [truncated]' }, toolInputTruncated: true, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' } }, 'tool_input_truncated'],
+      ['conflicting toolResult vs tool_response exit_code (P2-02)', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-conflict1', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' }, tool_response: { type: 'Bash', exit_code: 9, output_for_prompt: 'fail' } }, 'exit_code_unavailable'],
+      ['conflicting toolResult vs top-level exit_code (P2-02)', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-conflict2', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exit_code: 7, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' } }, 'exit_code_unavailable'],
+      ['conflicting PostToolUseFailure exit_code vs error text (P2-02)', { hookEventName: 'post_tool_use_failure', sessionId: 's1', toolUseId: 't-conflict3', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 9\nfail' }, 'exit_code_unavailable'],
+      ['conflicting afterShellExecution exit vs exit_code (P2-02)', { hook_event_name: 'afterShellExecution', conversation_id: 'c1', generation_id: 'g-conf', workspace_roots: [sb.workspace], command: 'ls', exit: 0, exit_code: 2 }, 'exit_code_unavailable'],
+      ['PostToolUse missing exit_code never fabricates 0', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-noexit', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { stdout: 'ok', stderr: '' } }, 'exit_code_unavailable'],
+      ['backgrounded pre_formatted shell', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't-bg2', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'sleep 5' }, toolResult: { type: 'Bash', exit_code: 0, pre_formatted: 'Started background shell' } }, 'background_command'],
+      ['standard Cursor afterShellExecution without exit', { hook_event_name: 'afterShellExecution', conversation_id: 'c1', generation_id: 'g1', workspace_roots: [sb.workspace], command: 'ls', output: 'ok', duration: 42 }, 'exit_code_unavailable'],
+      ['PostToolUseFailure exit 0 rejected', { hookEventName: 'post_tool_use_failure', sessionId: 's1', toolUseId: 't1', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'false' }, exitCode: 0 }, 'exit_code_unavailable'],
+      ['background command flag', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't2', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'sleep 5', run_in_background: true }, toolResult: { type: 'Bash', exit_code: 0 } }, 'background_command'],
+      ['interrupted', { hook_event_name: 'afterShellExecution', conversation_id: 'c1', generation_id: 'g2', workspace_roots: [sb.workspace], command: 'sleep 5', exit: 130, interrupted: true }, 'interrupted'],
+      ['unsupported tool', { hookEventName: 'post_tool_use', sessionId: 's1', toolUseId: 't3', toolName: 'search_replace', cwd: sb.workspace, toolInput: { command: 'x' }, toolResult: { exit_code: 0 } }, 'unsupported_tool'],
+    ]) {
+      const r = runGrokBuildHookEntry({
+        argv: ['--config', cfgPath],
+        stdinText: JSON.stringify(payload),
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(r.exitCode, 0, label);
+      assert.equal(r.reason, expectedReason, label);
+    }
+
+    const dbRead = openCompatSqlite(dbPath, { readonly: true });
+    const rows = dbRead
+      .prepare('SELECT host, exit_code, event_id FROM host_command_observations ORDER BY event_id ASC')
+      .all();
+    dbRead.close();
+    assert.deepEqual(rows, [
+      { host: 'grokbuild', exit_code: 0, event_id: 'grokbuild:cur-conv-1:turn:cur-shell-1' },
+      { host: 'grokbuild', exit_code: 9, event_id: 'grokbuild:gb-sess-1:p1:call-gb-3' },
+      { host: 'grokbuild', exit_code: 0, event_id: 'grokbuild:gb-sess-1:turn:call-gb-1' },
+      { host: 'grokbuild', exit_code: 7, event_id: 'grokbuild:gb-sess-1:turn:call-gb-2' },
+    ]);
+
+    const auditText = readFileSync(auditLog, 'utf8');
+    assert.equal(auditText.includes('GB_SECRET_PROMPT_DO_NOT_ECHO'), false);
+    assert.equal(auditText.includes('CURSOR_SECRET_PROMPT'), false);
+    assert.equal(auditText.includes('GB_CMD_SECRET'), false);
+    assert.equal(auditText.includes('GB_STDOUT_SECRET'), false);
+    assert.equal(auditText.includes('GB_FAIL_7_SECRET'), false);
+    assert.equal(auditText.includes('CURSOR_SHELL_OUTPUT_SECRET'), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('HOST-GROKBUILD-02: Grok Build unified exit-code conflict detection rejects CRLF, zero-exit contradictions, invalid Exit code headers, and cross-event conflicts (R4 P2-01)', () => {
+  const sb = createSandboxRoot();
+  try {
+    const auditLog = join(sb.logDir, 'grokbuild-r4.jsonl');
+    const cfgPath = join(sb.cfgDir, 'grokbuild-r4.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: sb.workspace,
+        authenticatedPrincipal: 'owner:local',
+        grokBuildVersion: '1.0.67',
+        auditLog,
+        storageRoot: sb.mfHome,
+      }),
+    );
+    const { dbPath } = seedAuthorizedProject(sb.workspace, 'owner:local');
+
+    // All contradictory / malformed Exit code error headers MUST fail closed with zero SQLite writes
+    for (const [label, payload] of [
+      ['Failure structured 7 vs CRLF Exit code 9', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c1', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 9\r\nerror' }],
+      ['Failure structured 7 vs bare CR Exit code 9', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c2', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 9\rerror' }],
+      ['Failure structured 7 vs Exit code 0 (LF)', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c3', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 0\nerr' }],
+      ['Failure structured 7 vs Exit code 0 (CRLF)', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c4', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 0\r\nerr' }],
+      ['Failure structured 7 vs invalid Exit code 256', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c5', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code 256\nerr' }],
+      ['Failure structured 7 vs invalid Exit code -1', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c6', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, error: 'Exit code -1\nerr' }],
+      ['Failure structured 7 vs toolResult.error CRLF conflict', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c7', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, toolResult: { error: 'Exit code 9\r\nerr' } }],
+      ['Failure structured 7 vs string toolResult conflict', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c7b', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, exitCode: 7, toolResult: 'Exit code 9\r\nerr' }],
+      ['Failure no structured exit vs Exit code 0', { hookEventName: 'post_tool_use_failure', sessionId: 'r4-s1', toolUseId: 'r4-c8', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, error: 'Exit code 0\nerr' }],
+      ['PostToolUse structured 0 vs Exit code 9 (LF)', { hookEventName: 'post_tool_use', sessionId: 'r4-s1', toolUseId: 'r4-c9', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' }, error: 'Exit code 9\nerr' }],
+      ['PostToolUse structured 0 vs Exit code 9 (CRLF)', { hookEventName: 'post_tool_use', sessionId: 'r4-s1', toolUseId: 'r4-c10', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { type: 'Bash', exit_code: 0, output_for_prompt: 'ok' }, error: 'Exit code 9\r\nerr' }],
+      ['PostToolUse structured 7 vs Exit code 0', { hookEventName: 'post_tool_use', sessionId: 'r4-s1', toolUseId: 'r4-c11', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { type: 'Bash', exit_code: 7, output_for_prompt: 'fail' }, error: 'Exit code 0\nerr' }],
+      ['PostToolUse structured 0 vs toolResult.error Exit code 9', { hookEventName: 'post_tool_use', sessionId: 'r4-s1', toolUseId: 'r4-c12', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { type: 'Bash', exit_code: 0, error: 'Exit code 9\nerr' } }],
+      ['PostToolUse without structured exit never derives from error text', { hookEventName: 'post_tool_use', sessionId: 'r4-s1', toolUseId: 'r4-c13', toolName: 'run_terminal_command', cwd: sb.workspace, toolInput: { command: 'npm test' }, toolResult: { stdout: 'ok' }, error: 'Exit code 9\nerr' }],
+      ['afterShellExecution structured 0 vs CRLF Exit code 9', { hook_event_name: 'afterShellExecution', conversation_id: 'r4-s1', generation_id: 'r4-c14', workspace_roots: [sb.workspace], command: 'npm test', exit: 0, error: 'Exit code 9\r\nerr' }],
+    ]) {
+      const r = runGrokBuildHookEntry({
+        argv: ['--config', cfgPath],
+        stdinText: JSON.stringify(payload),
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(r.exitCode, 0, label);
+      assert.equal(r.reason, 'exit_code_unavailable', label);
+    }
+
+    // Positive CRLF cases: pure CRLF failure header + consistent structured/CRLF header
+    const crlfOnly = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'post_tool_use_failure',
+        sessionId: 'r4-s1',
+        promptId: 'p1',
+        toolUseId: 'r4-ok-1',
+        toolName: 'run_terminal_command',
+        cwd: sb.workspace,
+        toolInput: { command: 'npm run build' },
+        error: 'Exit code 11\r\ncrlf build failed',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(crlfOnly.exitCode, 0);
+    assert.equal(crlfOnly.reason, 'recorded');
+
+    const crlfConsistent = runGrokBuildHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        hookEventName: 'post_tool_use_failure',
+        sessionId: 'r4-s1',
+        promptId: 'p1',
+        toolUseId: 'r4-ok-2',
+        toolName: 'run_terminal_command',
+        cwd: sb.workspace,
+        toolInput: { command: 'npm run check' },
+        exitCode: 12,
+        error: 'Exit code 12\r\nconsistent crlf failure',
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(crlfConsistent.exitCode, 0);
+    assert.equal(crlfConsistent.reason, 'recorded');
+
+    const dbRead = openCompatSqlite(dbPath, { readonly: true });
+    const rows = dbRead
+      .prepare('SELECT event_id, exit_code, output_excerpt FROM host_command_observations ORDER BY event_id ASC')
+      .all();
+    dbRead.close();
+    assert.deepEqual(rows, [
+      { event_id: 'grokbuild:r4-s1:p1:r4-ok-1', exit_code: 11, output_excerpt: 'crlf build failed' },
+      { event_id: 'grokbuild:r4-s1:p1:r4-ok-2', exit_code: 12, output_excerpt: 'consistent crlf failure' },
+    ]);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test('HOST-STATIC-01: all new src/host/ and sqlite-compat files contain zero RegExp constructors', () => {
   const hostDir = join(process.cwd(), 'src', 'host');
   const walk = (dir, out = []) => {
@@ -602,7 +1218,7 @@ test('HOST-STATIC-01: all new src/host/ and sqlite-compat files contain zero Reg
     join(process.cwd(), 'src', 'storage', 'sqlite-compat.ts'),
     join(process.cwd(), 'src', 'storage', 'embedded-schemas.ts'),
   ];
-  assert.ok(files.length >= 18);
+  assert.ok(files.length >= 28);
   for (const f of files) {
     const src = readFileSync(f, 'utf8');
     assert.equal(src.includes('RegExp('), false, `RegExp( forbidden in ${f}`);

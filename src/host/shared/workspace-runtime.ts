@@ -102,7 +102,7 @@ export type CompilePipelineContextResult =
 export interface RecordHostCommandObservationInput {
   readonly workspace: string;
   readonly authenticatedPrincipal: string;
-  readonly host: "claude_code" | "codex" | "agy";
+  readonly host: "claude_code" | "codex" | "agy" | "opencode" | "grokbuild";
   readonly eventId: string;
   readonly command: string;
   readonly exitCode: number;
@@ -151,13 +151,14 @@ export function setWorkspaceHostGrant(
   });
 }
 
-/** Ensure the idempotent host command observation table exists inside a project SQLite store. */
+/** Ensure the idempotent host command observation table exists inside a project SQLite store.
+ * Atomically migrates legacy 3-host CHECK tables to include `opencode` and `grokbuild` without data loss. */
 export function ensureHostCommandObservationsTable(projectDb: Database.Database): void {
   projectDb.exec(`
     CREATE TABLE IF NOT EXISTS host_command_observations (
       observation_id TEXT PRIMARY KEY NOT NULL,
       event_id TEXT NOT NULL UNIQUE,
-      host TEXT NOT NULL CHECK(host IN ('claude_code', 'codex', 'agy')),
+      host TEXT NOT NULL CHECK(host IN ('claude_code', 'codex', 'agy', 'opencode', 'grokbuild')),
       project_id TEXT NOT NULL,
       run_id TEXT,
       attempt_id TEXT,
@@ -168,6 +169,41 @@ export function ensureHostCommandObservationsTable(projectDb: Database.Database)
       recorded_at TEXT NOT NULL
     ) STRICT;
   `);
+
+  const existing = projectDb
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='host_command_observations'")
+    .get() as { readonly sql?: unknown } | undefined;
+  const ddl = typeof existing?.sql === "string" ? existing.sql : "";
+  if (ddl.length > 0 && (!ddl.includes("'opencode'") || !ddl.includes("'grokbuild'"))) {
+    atomic(projectDb, () => {
+      projectDb.exec(`
+        DROP TABLE IF EXISTS host_command_observations_v2;
+        CREATE TABLE host_command_observations_v2 (
+          observation_id TEXT PRIMARY KEY NOT NULL,
+          event_id TEXT NOT NULL UNIQUE,
+          host TEXT NOT NULL CHECK(host IN ('claude_code', 'codex', 'agy', 'opencode', 'grokbuild')),
+          project_id TEXT NOT NULL,
+          run_id TEXT,
+          attempt_id TEXT,
+          command_sha256 TEXT NOT NULL,
+          exit_code INTEGER NOT NULL,
+          output_excerpt TEXT NOT NULL,
+          content_digest TEXT NOT NULL,
+          recorded_at TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO host_command_observations_v2(
+          observation_id, event_id, host, project_id, run_id, attempt_id,
+          command_sha256, exit_code, output_excerpt, content_digest, recorded_at
+        )
+        SELECT
+          observation_id, event_id, host, project_id, run_id, attempt_id,
+          command_sha256, exit_code, output_excerpt, content_digest, recorded_at
+        FROM host_command_observations;
+        DROP TABLE host_command_observations;
+        ALTER TABLE host_command_observations_v2 RENAME TO host_command_observations;
+      `);
+    });
+  }
 }
 
 export function resolveProjectSqlitePath(workspaceDir: string): string | null {

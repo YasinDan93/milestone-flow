@@ -11,6 +11,10 @@ import { loadClaudeHookConfig } from "../host/claude-code/hook-entry.ts";
 import { assessClaudeCodeVersion } from "../host/claude-code/version-matrix.ts";
 import { loadCodexHookConfig } from "../host/codex/hook-entry.ts";
 import { assessCodexVersion } from "../host/codex/version-matrix.ts";
+import { loadGrokBuildHookConfig } from "../host/grokbuild/hook-entry.ts";
+import { assessGrokBuildVersion } from "../host/grokbuild/version-matrix.ts";
+import { loadOpenCodeHookConfig } from "../host/opencode/hook-entry.ts";
+import { assessOpenCodeVersion } from "../host/opencode/version-matrix.ts";
 import { withMilestoneFlowStorage } from "../host/shared/storage-locator.ts";
 import {
   isEqualOrWithinPhysical,
@@ -27,7 +31,9 @@ import {
 } from "../host/shared/workspace-runtime.ts";
 import { inspectMilestoneFlowMcpConfig } from "../mcp/config.ts";
 import { findRegisteredHostCommand } from "./host-config.ts";
+import { isWorkspaceHostSubdirSafe } from "./install.ts";
 import {
+  buildHookCommands,
   defaultBinaryFilePath,
   extractBinaryPathFromCommand,
   hookConfigFilePath,
@@ -35,7 +41,6 @@ import {
   resolveHostConfigPath,
   resolveMilestoneFlowHome,
   resolveUserHome,
-  shellQuotePath,
   workspaceProjectNamespace,
   type SupportedHost,
 } from "./paths.ts";
@@ -79,6 +84,8 @@ function parseHostFromConfigFilename(fileName: string): SupportedHost | null {
   if (fileName.startsWith("claude-code-mf-")) return "claude-code";
   if (fileName.startsWith("codex-mf-")) return "codex";
   if (fileName.startsWith("agy-mf-")) return "agy";
+  if (fileName.startsWith("opencode-mf-")) return "opencode";
+  if (fileName.startsWith("grokbuild-mf-")) return "grokbuild";
   return null;
 }
 
@@ -110,6 +117,8 @@ function checkBinaryStatus(command: string | null, platform: string): DoctorBina
 function assessVersion(host: SupportedHost, version: unknown): boolean {
   if (host === "claude-code") return assessClaudeCodeVersion(version).status === "supported";
   if (host === "codex") return assessCodexVersion(version).status === "supported";
+  if (host === "opencode") return assessOpenCodeVersion(version).status === "supported";
+  if (host === "grokbuild") return assessGrokBuildVersion(version).status === "supported";
   return assessAgyVersion(version).status === "supported";
 }
 
@@ -127,6 +136,7 @@ function inspectSingleConfig(input: {
   let workspace: string | null = input.explicitWorkspace;
   let principal: string | null = null;
   let hostVersion: string | null = null;
+  let legacyCursor = false;
 
   // Attempt strict loader first.
   if (input.host === "claude-code") {
@@ -144,6 +154,23 @@ function inspectSingleConfig(input: {
       workspace = res.config.workspace;
       principal = res.config.authenticatedPrincipal;
       hostVersion = res.config.codexVersion;
+    }
+  } else if (input.host === "opencode") {
+    const res = loadOpenCodeHookConfig(input.hookConfigPath, input.forbiddenRoots, input.env);
+    if (res.ok) {
+      configValid = true;
+      workspace = res.config.workspace;
+      principal = res.config.authenticatedPrincipal;
+      hostVersion = res.config.opencodeVersion;
+    }
+  } else if (input.host === "grokbuild") {
+    const res = loadGrokBuildHookConfig(input.hookConfigPath, input.forbiddenRoots, input.env);
+    if (res.ok) {
+      configValid = true;
+      workspace = res.config.workspace;
+      principal = res.config.authenticatedPrincipal;
+      hostVersion = res.config.grokBuildVersion;
+      legacyCursor = res.config.legacyCursor === true;
     }
   } else {
     const res = loadAgyHookConfig(input.hookConfigPath, input.forbiddenRoots, input.env);
@@ -176,9 +203,16 @@ function inspectSingleConfig(input: {
                 ? parsed.claudeCodeVersion
                 : input.host === "codex"
                   ? parsed.codexVersion
-                  : parsed.agyVersion;
+                  : input.host === "opencode"
+                    ? parsed.opencodeVersion
+                    : input.host === "grokbuild"
+                      ? parsed.grokBuildVersion
+                      : parsed.agyVersion;
             if (typeof rawVer === "string") {
               hostVersion = rawVer;
+            }
+            if (input.host === "grokbuild" && parsed.legacyCursor === true) {
+              legacyCursor = true;
             }
           }
         }
@@ -193,19 +227,35 @@ function inspectSingleConfig(input: {
   // Check host config registration & binary status
   let registered = false;
   let binary: DoctorBinaryStatus = "unknown";
-  const qCfg = shellQuotePath(input.hookConfigPath);
-  if (workspace !== null && qCfg !== null) {
-    const marker = ` hook ${input.host} --config ${qCfg}`;
-    const hostCfgPath = resolveHostConfigPath(input.host, workspace, input.env, input.userHome);
-    if (hostCfgPath !== null) {
+  const builtMarker = buildHookCommands({
+    host: input.host,
+    binPath: defaultBinaryFilePath(input.mfHome, input.platform),
+    hookConfigPath: input.hookConfigPath,
+    mfHome: input.mfHome,
+    includeHomeEnv: false,
+    platform: input.platform,
+  });
+  if (workspace !== null && builtMarker !== null) {
+    const hostCfgPath = resolveHostConfigPath(input.host, workspace, input.env, input.userHome, {
+      legacyCursor,
+    });
+    const wsScoped =
+      input.host === "agy" || input.host === "opencode" || input.host === "grokbuild";
+    const subdirSafe = !wsScoped || (hostCfgPath !== null && isWorkspaceHostSubdirSafe(workspace, hostCfgPath));
+    if (hostCfgPath !== null && subdirSafe) {
       try {
         const lst = lstatSync(hostCfgPath);
         if (!lst.isSymbolicLink() && lst.isFile()) {
           const rawHost = readFileSync(hostCfgPath, "utf8");
-          const cmd = findRegisteredHostCommand(input.host, rawHost, marker);
-          if (cmd !== null) {
+          const matched = findRegisteredHostCommand(input.host, rawHost, builtMarker.marker, {
+            legacyCursor,
+          });
+          if (matched !== null) {
             registered = true;
-            binary = checkBinaryStatus(cmd, input.platform);
+            binary =
+              input.host === "opencode"
+                ? checkBinaryFilePath(matched, input.platform)
+                : checkBinaryStatus(matched, input.platform);
           }
         }
       } catch {

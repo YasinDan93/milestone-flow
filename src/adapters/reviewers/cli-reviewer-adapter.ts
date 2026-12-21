@@ -43,10 +43,12 @@ import {
 import {
   CLAUDE_REVIEWER_DIALECT,
   GROK_REVIEWER_DIALECT,
+  OPENCODE_REVIEWER_DIALECT,
   discoverDialectCliSurface,
   findForbiddenToolActivity,
   getCliReviewerDialect,
   listCliReviewerDialects,
+  parseOpenCodeToollessJsonOutput,
   parseToollessStreamJsonOutput,
   registerCliReviewerDialect,
   resolveEffectiveDialectIsolationMode,
@@ -75,10 +77,12 @@ import { resolveCodexExecutable } from '../codex/codex-worker-config.ts';
 export {
   CLAUDE_REVIEWER_DIALECT,
   GROK_REVIEWER_DIALECT,
+  OPENCODE_REVIEWER_DIALECT,
   discoverDialectCliSurface,
   findForbiddenToolActivity,
   getCliReviewerDialect,
   listCliReviewerDialects,
+  parseOpenCodeToollessJsonOutput,
   parseToollessStreamJsonOutput,
   registerCliReviewerDialect,
   resolveEffectiveDialectIsolationMode,
@@ -94,7 +98,7 @@ export {
   type WindowsBatchWrappedCommand,
 };
 
-export type CliReviewerPreset = 'codex' | 'claude' | 'grok' | 'dialect' | 'generic';
+export type CliReviewerPreset = 'codex' | 'claude' | 'grok' | 'opencode' | 'dialect' | 'generic';
 
 export interface CliReviewerAdapterOptions {
   adapter_id: string;
@@ -442,22 +446,25 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             assertWorkspaceNoDeniedOverlap(explicitProbeWorkspace, effectiveDeniedReads);
           }
 
-          const dialectEnv = activeDialect.build_env({
-            base_env: env,
-            scratch_dir: null,
-            overlay_config_path: null,
-          });
+          const probeScratchDir = realpathSync(mkdtempSync(join(tmpdir(), `mf-rev-probe-scratch-${activeDialect.id}-`)));
           let surface: CliDialectSurfaceDiscovery;
           try {
+            const dialectEnv = activeDialect.build_env({
+              base_env: env,
+              scratch_dir: probeScratchDir,
+              overlay_config_path: null,
+            });
+            const surfaceCwd = activeDialect.spawn_cwd_mode === 'scratch' ? probeScratchDir : effectiveProbeWorkspace;
             surface = discoverDialectCliSurface(
               exe,
               activeDialect,
               dialectEnv,
               isoSession ? (argv) => isoSession!.wrap(exe, argv) : undefined,
-              effectiveProbeWorkspace,
+              surfaceCwd,
             );
           } finally {
             isoSession?.cleanup();
+            try { rmSync(probeScratchDir, { recursive: true, force: true }); } catch { /* best-effort */ }
           }
           observedVersion = surface.version_line;
           if (!surface.surface_ok) {
@@ -632,7 +639,14 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             scratch_dir: scratchDir,
             overlay_config_path: overlayPath,
           });
-          const surface = discoverDialectCliSurface(exe, activeDialect, dialectEnv, (argv) => isoSession.wrap(exe, argv));
+          const spawnCwd = activeDialect.spawn_cwd_mode === 'scratch' ? scratchDir : safeWorkspace;
+          const surface = discoverDialectCliSurface(
+            exe,
+            activeDialect,
+            dialectEnv,
+            (argv) => isoSession.wrap(exe, argv),
+            spawnCwd,
+          );
           if (!surface.surface_ok) {
             const issues: string[] = [];
             if (!surface.version_line) issues.push('version_probe_failed');
@@ -736,7 +750,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           }
 
           const child = spawn(launchPlan.command, launchPlan.argv, {
-            cwd: safeWorkspace,
+            cwd: spawnCwd,
             env: dialectEnv,
             detached: process.platform !== 'win32',
             shell: false,

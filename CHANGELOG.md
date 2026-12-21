@@ -2,6 +2,29 @@
 
 All notable changes to **Milestone Flow** are documented in this file.
 
+## [0.5.0] - 2026-12-20
+
+### Added
+- **Cross-OS OpenCode Thin Host Hook & Zero-Dependency ESM Plugin (`--host opencode`)**:
+  - Added fail-closed OpenCode hook runtime (`milestone-flow hook opencode`), version matrix (`mf-opencode-matrix-2026-12-20-v1`, `>= 1.0.0` and `< 2.0.0`), zero-leak JSONL audit logging, prompt-free delivery context injection (`experimental.chat.system.transform` / `session.context`), and idempotent `bash`/`shell` command observation recording (`tool.execute.after`, including `args.workdir` workspace containment and `metadata.timeout` fail-closed checks).
+  - `milestone-flow install --host opencode` generates a self-contained, non-blocking async (`spawn`) zero-external-dependency ESM plugin at `<workspace>/.opencode/plugins/milestone-flow.js` (matching OpenCode's `{plugin,plugins}/*.{ts,js}` loader, with ownership header conflict protection, legacy path migration cleanup, full ancestor symlink validation, and safe `.cmd`/`.bat` Windows npm shim wrapping), working natively across **macOS, Linux, and Windows**.
+- **Cross-OS Cursor / Grok Build Thin Host Hook (`--host grokbuild` / `--host cursor`)**:
+  - Added fail-closed Grok Build / Cursor hook runtime (`milestone-flow hook grokbuild` and alias `cursor`), version matrix (`mf-grokbuild-matrix-2026-12-20-v1`, `>= 1.0.0` and `< 2.0.0`), normalizing Grok Build snake_case & PascalCase payloads (`post_tool_use` / `PostToolUse`, `post_tool_use_failure` / `PostToolUseFailure`, `run_terminal_command` / `Bash` / `Shell`, `toolResult` / `tool_response` including non-zero `exit_code` and `output_for_prompt`, `GROK_HOOK_EVENT` / `GROK_SESSION_ID` / `GROK_WORKSPACE_ROOT`) and legacy Cursor camelCase payloads (`sessionStart`, `afterShellExecution`).
+  - Defaults to project-level `<workspace>/.grok/hooks/milestone-flow.json` registering `PostToolUse` and `PostToolUseFailure` (matcher `Bash|Shell|run_terminal_command`, preserving third-party hooks, noting `grokbuild_trust_required` and `grokbuild_context_via_mcp` because Grok Build currently discards stdout on allowing `UserPromptSubmit` hooks).
+  - Supports `--legacy-cursor` for `<workspace>/.cursor/hooks.json` (`version: 1`, `sessionStart` `additional_context` injection + `afterShellExecution` fail-closed observer, auto-detected during `doctor` and `uninstall`, noting `legacy_cursor_exit_code_caveat` when a legacy Cursor `afterShellExecution` payload omits an integer exit code).
+- **OpenCode Autonomous Read-Only Reviewer Dialect & Model Discovery**:
+  - Added `opencode-cli-reviewer` (`OPENCODE_REVIEWER_DIALECT`) using `opencode run --format json --model <provider/model>` with `OPENCODE_PURE=1`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`, isolated empty `OPENCODE_CONFIG_DIR` / `XDG_CONFIG_HOME` + scratch working directory (blocking candidate workspace plugins/configs while preserving `XDG_DATA_HOME` auth), `OPENCODE_PERMISSION='{"*":"deny"}'` and `OPENCODE_CONFIG_CONTENT` deny-all enforcement, strict single-step fail-closed JSONL tool-activity auditing (`parseOpenCodeToollessJsonOutput`), autonomous version matrix (`>= 1.0.0` and `< 2.0.0`), isolated zero-token `opencode models` (`provider/model`) discovery, and Web UI external reviewer pool preset parity.
+
+### Improved
+- **Atomic SQLite Observation Schema Upgrade**:
+  - Expanded `host_command_observations` to accept `opencode` and `grokbuild` hosts alongside `claude_code`, `codex`, and `agy`, with automatic atomic in-place migration of existing v0.1–v0.4 project databases preserving all prior rows.
+- **Cross-OS Hook Command Quoting & Windows CI Coverage**:
+  - Added safe Windows double-quoted hook command generation and `storageRoot` config persistence when `MILESTONE_FLOW_HOME` is explicitly set on Windows (avoiding POSIX `VAR=val` prefixes), while preserving `hooks_unsupported_on_windows` for POSIX-only hosts (`claude-code`, `codex`, `agy`).
+  - Extended GitHub Actions `windows-smoke` CI to verify real Windows `opencode` and `grokbuild` / `cursor` hook `install`, `doctor`, and `uninstall` flows end-to-end.
+
+### Fixed
+- **Web UI Topbar Version Badge Variable Reference**: Fixed a client-side `ReferenceError` in `renderTopbar()` where `publicBootstrap.app_version` was referenced instead of the parsed `publicCfg.app_version` bootstrap config object.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

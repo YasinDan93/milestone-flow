@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Changelog](CHANGELOG.md) · [Architecture Decisions](docs/adr/001-dual-db-budget-and-side-effect-fences.md) · [Security](SECURITY.md) · [License (Apache-2.0)](LICENSE)
 
-**Milestone Flow** is a local-first execution runtime for AI-native software delivery across **Claude Code**, **Codex CLI**, and **Antigravity (AGY)**.
+**Milestone Flow** is a local-first execution runtime for AI-native software delivery across **Claude Code**, **Codex CLI**, **Antigravity (AGY)**, **OpenCode**, and **Cursor / Grok Build**.
 
 It provides the deterministic state machine and verification layer underneath your coding assistant:
 
@@ -22,6 +22,8 @@ Hooks use **bounded version range matching** (with tested versions listed separa
 | Claude Code | `mf-claude-code-matrix-2026-12-10-v2` | `>= 2.1.340` and `< 3.0.0` | `2.1.340` |
 | Codex CLI | `mf-codex-cli-matrix-2026-12-10-v2` | `>= 0.174.0-alpha.17` and `< 0.175.0` (`-alpha.N` suffix only) | `0.174.0-alpha.17` |
 | Antigravity / AGY | `mf-agy-matrix-2026-12-10-v2` | `>= 1.4.10` and `< 2.0.0`, or `>= 2.39.0` and `< 3.0.0` | `1.4.10`, `2.39.0` |
+| OpenCode | `mf-opencode-matrix-2026-12-20-v1` | `>= 1.0.0` and `< 2.0.0` (macOS / Linux / Windows) | `1.0.0` |
+| Cursor / Grok Build | `mf-grokbuild-matrix-2026-12-20-v1` | `>= 1.0.0` and `< 2.0.0` (macOS / Linux / Windows) | `1.0.67` |
 
 Run `milestone-flow --version` to print the built-in version matrix.
 
@@ -72,6 +74,13 @@ milestone-flow install --host codex --workspace /abs/path/to/repo --principal ow
 
 # Antigravity / AGY (macOS/Linux; writes independent "milestone-flow" group in <workspace>/.agents/hooks.json)
 milestone-flow install --host agy --workspace /abs/path/to/repo --principal owner:local --host-version 1.4.10 --apply
+
+# OpenCode (macOS/Linux/Windows; writes async zero-dependency ESM plugin at <workspace>/.opencode/plugins/milestone-flow.js)
+milestone-flow install --host opencode --workspace /abs/path/to/repo --principal owner:local --host-version 1.0.0 --apply
+
+# Cursor / Grok Build (macOS/Linux/Windows; writes <workspace>/.grok/hooks/milestone-flow.json for shell observation; alias `--host cursor`; add `--legacy-cursor` for <workspace>/.cursor/hooks.json)
+milestone-flow install --host grokbuild --workspace /abs/path/to/repo --principal owner:local --host-version 1.0.67 --apply
+milestone-flow install --host cursor --workspace /abs/path/to/repo --principal owner:local --host-version 1.0.67 --legacy-cursor --apply
 ```
 
 What `--apply` does safely:
@@ -79,8 +88,11 @@ What `--apply` does safely:
 - Creates `0600` timestamped backups (`<host-config>.milestone-flow-backup-<UTCSTAMP>`) before modifying any existing host config.
 - Writes files atomically via same-directory `O_EXCL | O_NOFOLLOW` temp files (refusing symlinks) and validates the written hook config through the host's own loader before touching host configs.
 - Generates `<MILESTONE_FLOW_HOME>/config/mcp.json` and prints `mcpServerCommand` (plus ready-to-paste `clientConfigs` under `install --host mcp`). **It does not auto-edit your host's MCP server list.**
-- **Windows note**: Hook installation (`claude-code`, `codex`, `agy`) is refused on Windows with exit code `2` and `hooks_unsupported_on_windows` before any validation or write; use `milestone-flow install --host mcp` instead (live-verified on Windows 11 with Node.js for `install --host mcp`, 6-tool stdio handshake, and `windows-x64.exe` compilation, plus continuous GitHub Actions Windows CI).
-- **Codex CLI note**: After installing Codex hooks, confirm hook trust manually inside Codex (reported via `notes: ["codex_trust_required"]`).
+- **Windows note**: Thin hooks for **OpenCode** (`--host opencode`) and **Cursor / Grok Build** (`--host grokbuild` / `--host cursor`, with optional `--legacy-cursor`) install and run natively on Windows, macOS, and Linux. Hook installation for POSIX-only hosts (`claude-code`, `codex`, `agy`) is refused on Windows with exit code `2` and `hooks_unsupported_on_windows` before any validation or write; use `milestone-flow install --host mcp` on Windows for those hosts (verified on Windows 11 with Node.js and continuous GitHub Actions Windows CI).
+- **Codex CLI, Grok Build & Legacy Cursor notes**:
+  - After installing Codex or default Grok Build project hooks, confirm hook trust inside the host (`codex_trust_required` / `grokbuild_trust_required`).
+  - Default **Grok Build** hooks record `run_terminal_command` / `Bash` / `Shell` observations (`PostToolUse` + `PostToolUseFailure`); because Grok Build currently discards stdout on allowing `UserPromptSubmit` hooks, pair it with `stdio` MCP (`mf_status`) for pipeline context (`grokbuild_context_via_mcp`).
+  - `--legacy-cursor` writes `.cursor/hooks.json` (`sessionStart` `additional_context` injection + `afterShellExecution` fail-closed observer). If a legacy Cursor `afterShellExecution` payload omits an integer exit code, Milestone Flow fails closed (`exit_code_unavailable`) rather than guessing exit 0 (`legacy_cursor_exit_code_caveat`); pair with `stdio` MCP.
 
 ### 3. Register Local `stdio` MCP (6 Core Tools)
 

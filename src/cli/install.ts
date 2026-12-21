@@ -18,13 +18,17 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { loadAgyHookConfig } from "../host/agy/hook-entry.ts";
 import { assessAgyVersion } from "../host/agy/version-matrix.ts";
 import { loadClaudeHookConfig } from "../host/claude-code/hook-entry.ts";
 import { assessClaudeCodeVersion } from "../host/claude-code/version-matrix.ts";
 import { loadCodexHookConfig } from "../host/codex/hook-entry.ts";
 import { assessCodexVersion } from "../host/codex/version-matrix.ts";
+import { loadGrokBuildHookConfig } from "../host/grokbuild/hook-entry.ts";
+import { assessGrokBuildVersion } from "../host/grokbuild/version-matrix.ts";
+import { loadOpenCodeHookConfig } from "../host/opencode/hook-entry.ts";
+import { assessOpenCodeVersion } from "../host/opencode/version-matrix.ts";
 import { MILESTONE_FLOW_HOME_ENV, trustedStorageRoot } from "../host/shared/storage-locator.ts";
 import {
   canonicalizeExistingOrParent,
@@ -47,7 +51,7 @@ import {
   validateMilestoneFlowMcpConfigObject,
 } from "../mcp/config.ts";
 import { atomicWriteFile, writeBackupFile } from "./fs-write.ts";
-import { mergeHostConfig, removeHostConfig } from "./host-config.ts";
+import { isOwnedOpenCodePlugin, mergeHostConfig, removeHostConfig } from "./host-config.ts";
 import { detectCliRuntimeInfo, type CliRuntimeInfo } from "./install-channel.ts";
 import {
   agyStateDirPath,
@@ -57,6 +61,8 @@ import {
   defaultBinaryFilePath,
   hookConfigFilePath,
   isHomeEnvExplicitlySet,
+  isWindowsSupportedHookHost,
+  legacyOpenCodePluginPath,
   mcpConfigFilePath,
   resolveCodexHomeDir,
   resolveHostConfigPath,
@@ -73,6 +79,7 @@ export interface InstallCommandInput {
   readonly principal: string | undefined;
   readonly hostVersion: string | undefined;
   readonly agyDataDir?: string;
+  readonly legacyCursor?: boolean;
   readonly bin?: string;
   readonly apply: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -97,10 +104,12 @@ export interface InstallMcpCommandInput {
 export interface UninstallCommandInput {
   readonly host: SupportedHost;
   readonly workspace: string;
+  readonly legacyCursor?: boolean;
   readonly apply: boolean;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly forbiddenRoots?: readonly string[];
   readonly now?: () => number;
+  readonly platform?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -149,7 +158,44 @@ function staleWorkspaceError(
 function isSupportedHostVersion(host: SupportedHost, version: unknown): version is string {
   if (host === "claude-code") return assessClaudeCodeVersion(version).status === "supported";
   if (host === "codex") return assessCodexVersion(version).status === "supported";
+  if (host === "opencode") return assessOpenCodeVersion(version).status === "supported";
+  if (host === "grokbuild") return assessGrokBuildVersion(version).status === "supported";
   return assessAgyVersion(version).status === "supported";
+}
+
+function isWorkspaceScopedHost(host: SupportedHost): boolean {
+  return host === "agy" || host === "opencode" || host === "grokbuild";
+}
+
+/** Verify every directory ancestor between realWorkspace and dirname(hostCfgPath) is a real non-symlink dir (or missing). */
+export function isWorkspaceHostSubdirSafe(realWorkspace: string, hostCfgPath: string): boolean {
+  const targetDir = dirname(hostCfgPath);
+  const rel = relative(realWorkspace, targetDir);
+  if (rel.length === 0 || isAbsolute(rel)) {
+    return false;
+  }
+  const parts = rel.split(sep);
+  let cur = realWorkspace;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.length === 0 || part === "." || part === "..") {
+      return false;
+    }
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return false;
+      }
+    } catch (err) {
+      const code = (err as { readonly code?: unknown } | null)?.code;
+      if (code === "ENOENT") {
+        return true;
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 function resolveValidWorkspace(rawWorkspace: string): string | null {
@@ -167,14 +213,40 @@ function resolveValidWorkspace(rawWorkspace: string): string | null {
   }
 }
 
-function isAgyAgentsDirSafe(hostCfgPath: string): boolean {
-  const agentsDir = dirname(hostCfgPath);
+function detectPersistedLegacyCursor(hookCfgPath: string): boolean {
   try {
-    const st = lstatSync(agentsDir);
-    return !st.isSymbolicLink() && st.isDirectory();
-  } catch (err) {
-    const code = (err as { readonly code?: unknown } | null)?.code;
-    return code === "ENOENT";
+    const st = lstatSync(hookCfgPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) {
+      return false;
+    }
+    const parsed: unknown = JSON.parse(readFileSync(hookCfgPath, "utf8"));
+    return isPlainObject(parsed) && parsed.legacyCursor === true;
+  } catch {
+    return false;
+  }
+}
+
+function inspectOwnedLegacyOpenCodePlugin(
+  realWorkspace: string,
+  marker: string,
+): { readonly owned: true; readonly path: string; readonly content: string } | { readonly owned: false; readonly path: string } {
+  const legacyPath = legacyOpenCodePluginPath(realWorkspace);
+  if (!isWorkspaceHostSubdirSafe(realWorkspace, legacyPath)) {
+    return { owned: false, path: legacyPath };
+  }
+  const readRes = readExistingRegularFile(legacyPath);
+  if (readRes.status !== "ok" || !isOwnedOpenCodePlugin(readRes.content, marker)) {
+    return { owned: false, path: legacyPath };
+  }
+  return { owned: true, path: legacyPath, content: readRes.content };
+}
+
+function removeOwnedLegacyOpenCodePlugin(legacyPath: string): void {
+  unlinkSync(legacyPath);
+  try {
+    rmdirSync(dirname(legacyPath));
+  } catch {
+    // Only remove legacy .opencode/plugins/milestone-flow directory if empty.
   }
 }
 
@@ -653,6 +725,12 @@ function validateWrittenHookConfig(
   if (host === "codex") {
     return loadCodexHookConfig(hookCfgPath, forbiddenRoots, env).ok;
   }
+  if (host === "opencode") {
+    return loadOpenCodeHookConfig(hookCfgPath, forbiddenRoots, env).ok;
+  }
+  if (host === "grokbuild") {
+    return loadGrokBuildHookConfig(hookCfgPath, forbiddenRoots, env).ok;
+  }
   return loadAgyHookConfig(hookCfgPath, forbiddenRoots, env).ok;
 }
 
@@ -883,9 +961,10 @@ export function runInstallMcpCommand(input: InstallMcpCommandInput): CliCommandO
 }
 
 export function runInstallCommand(input: InstallCommandInput): CliCommandOutput {
-  // Refuse hook installation on Windows before any other validation or writes.
+  // Refuse legacy POSIX-only hook installation on Windows before any other validation or writes.
+  // OpenCode and Grok Build / Cursor hooks run natively across macOS, Linux, and Windows.
   const effectivePlatform = input.platform !== undefined ? input.platform : process.platform;
-  if (effectivePlatform === "win32") {
+  if (effectivePlatform === "win32" && !isWindowsSupportedHookHost(input.host)) {
     return jsonOut(
       { action: "install", error: "hooks_unsupported_on_windows" },
       2,
@@ -929,7 +1008,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
   if (input.bin !== undefined) {
     binPath = input.bin;
   } else {
-    const runtimeInfo = input.runtimeInfo ?? detectCliRuntimeInfo({ platform: process.platform });
+    const runtimeInfo = input.runtimeInfo ?? detectCliRuntimeInfo({ platform: effectivePlatform });
     if (runtimeInfo.is_ephemeral_npx) {
       return jsonOut(
         {
@@ -942,11 +1021,12 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
       );
     }
     const autoBin =
+      effectivePlatform === process.platform &&
       (runtimeInfo.channel === "npm" || runtimeInfo.channel === "binary") &&
       runtimeInfo.stable_cli_bin !== null
         ? runtimeInfo.stable_cli_bin
         : null;
-    binPath = autoBin ?? defaultBinaryFilePath(mfHome);
+    binPath = autoBin ?? defaultBinaryFilePath(mfHome, effectivePlatform);
   }
   if (!isNonEmptyAbsolutePath(binPath)) {
     return failAction("install", "bin_invalid");
@@ -992,11 +1072,14 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
   }
 
   // 7. Build paths & check shell quotability
+  const legacyCursor = input.host === "grokbuild" && input.legacyCursor === true;
   const ns = workspaceProjectNamespace(realWorkspace);
   const hookCfgPath = hookConfigFilePath(mfHome, input.host, ns);
   const auditPath = auditLogFilePath(mfHome, input.host, ns);
   const mcpPath = mcpConfigFilePath(mfHome);
-  const hostCfgPath = resolveHostConfigPath(input.host, realWorkspace, input.env, userHome);
+  const hostCfgPath = resolveHostConfigPath(input.host, realWorkspace, input.env, userHome, {
+    legacyCursor,
+  });
   if (hostCfgPath === null) {
     return failAction("install", "host_config_not_regular");
   }
@@ -1010,18 +1093,32 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
     codexHome = resolvedCodexHome;
   }
 
+  const includeHomeEnv = isHomeEnvExplicitlySet(input.env);
   const built = buildHookCommands({
     host: input.host,
     binPath,
     hookConfigPath: hookCfgPath,
     mfHome,
-    includeHomeEnv: isHomeEnvExplicitlySet(input.env),
+    includeHomeEnv,
+    platform: effectivePlatform,
   });
   if (built === null) {
     return failAction("install", "path_unquotable");
   }
 
-  // Build exact hook config payload (never writes contextBudgetBytes or storageRoot)
+  const openCodePlugin =
+    input.host === "opencode"
+      ? {
+          binPath,
+          hookConfigPath: hookCfgPath,
+          mfHome: includeHomeEnv ? mfHome : null,
+        }
+      : undefined;
+
+  // Build exact hook config payload. On Windows with custom MILESTONE_FLOW_HOME, persist storageRoot
+  // in hook config for cross-OS hosts since Windows hook runners do not accept POSIX VAR=val prefixes.
+  const persistWindowsStorageRoot =
+    effectivePlatform === "win32" && includeHomeEnv && isWindowsSupportedHookHost(input.host);
   const hookConfig: Record<string, unknown> =
     input.host === "claude-code"
       ? {
@@ -1040,18 +1137,38 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
             codexHome: codexHome!,
             codexVersion: hostVersion,
           }
-        : {
-            schemaVersion: 1,
-            workspace: realWorkspace,
-            authenticatedPrincipal: principal,
-            auditLog: auditPath,
-            agyVersion: hostVersion,
-            agyDataDir: agyDataDir!,
-            stateDir: stateDir!,
-          };
+        : input.host === "opencode"
+          ? {
+              schemaVersion: 1,
+              workspace: realWorkspace,
+              authenticatedPrincipal: principal,
+              auditLog: auditPath,
+              opencodeVersion: hostVersion,
+              ...(persistWindowsStorageRoot ? { storageRoot: mfHome } : {}),
+            }
+          : input.host === "grokbuild"
+            ? {
+                schemaVersion: 1,
+                workspace: realWorkspace,
+                authenticatedPrincipal: principal,
+                auditLog: auditPath,
+                grokBuildVersion: hostVersion,
+                ...(legacyCursor ? { legacyCursor: true } : {}),
+                ...(persistWindowsStorageRoot ? { storageRoot: mfHome } : {}),
+              }
+            : {
+                schemaVersion: 1,
+                workspace: realWorkspace,
+                authenticatedPrincipal: principal,
+                auditLog: auditPath,
+                agyVersion: hostVersion,
+                agyDataDir: agyDataDir!,
+                stateDir: stateDir!,
+              };
 
   // 8 & 9. Read & validate host config merge
-  if (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) {
+  const wsScoped = isWorkspaceScopedHost(input.host);
+  if (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) {
     return failAction("install", "host_config_not_regular");
   }
   const existingHost = readExistingRegularFile(hostCfgPath);
@@ -1065,6 +1182,8 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
     ns,
     commands: built.commands,
     marker: built.marker,
+    ...(legacyCursor ? { legacyCursor: true } : {}),
+    ...(openCodePlugin !== undefined ? { openCodePlugin } : {}),
   });
   if (!hostMerge.ok) {
     return failAction("install", hostMerge.error);
@@ -1076,9 +1195,22 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
     return mcpPlanErrorOutput(mcpPath, mcpMerge);
   }
 
+  const legacyOpenCode =
+    input.host === "opencode" ? inspectOwnedLegacyOpenCodePlugin(realWorkspace, built.marker) : null;
+
   const notes: string[] = [];
   if (!binExistsAsFile) notes.push("binary_missing");
   if (input.host === "codex") notes.push("codex_trust_required");
+  if (input.host === "opencode" && legacyOpenCode !== null && legacyOpenCode.owned) {
+    notes.push("opencode_legacy_plugin_migrated");
+  }
+  if (input.host === "grokbuild" && !legacyCursor) {
+    notes.push("grokbuild_trust_required");
+    notes.push("grokbuild_context_via_mcp");
+  }
+  if (input.host === "grokbuild" && legacyCursor) {
+    notes.push("legacy_cursor_exit_code_caveat");
+  }
 
   if (!input.apply) {
     return jsonOut({
@@ -1125,7 +1257,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
   try {
     // Re-check host config before creating directories or acquiring lock.
     if (
-      (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) ||
+      (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) ||
       !hostConfigUnchangedSince(hostCfgPath, existingHostContent)
     ) {
       return failAction("install", "host_config_changed");
@@ -1144,7 +1276,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
 
     // Under lock: re-check host config and re-read/re-plan mcp.json before writing anything.
     if (
-      (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) ||
+      (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) ||
       !hostConfigUnchangedSince(hostCfgPath, existingHostContent)
     ) {
       return failAction("install", "host_config_changed");
@@ -1155,6 +1287,8 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
       ns,
       commands: built.commands,
       marker: built.marker,
+      ...(legacyCursor ? { legacyCursor: true } : {}),
+      ...(openCodePlugin !== undefined ? { openCodePlugin } : {}),
     });
     if (!liveHostMerge.ok) {
       return failAction("install", liveHostMerge.error);
@@ -1221,7 +1355,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
 
     if (liveHostMerge.change !== "unchanged" && liveHostMerge.nextText !== null) {
       if (
-        (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) ||
+        (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) ||
         !hostConfigUnchangedSince(hostCfgPath, existingHostContent)
       ) {
         rollbackApplied();
@@ -1232,6 +1366,12 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
         backupPath = writeBackupFile(hostCfgPath, existingHostContent, nowMs);
       }
       atomicWriteFile(hostCfgPath, liveHostMerge.nextText, 0o600);
+    }
+    if (input.host === "opencode") {
+      const liveLegacy = inspectOwnedLegacyOpenCodePlugin(realWorkspace, built.marker);
+      if (liveLegacy.owned) {
+        removeOwnedLegacyOpenCodePlugin(liveLegacy.path);
+      }
     }
     anyPersistentWrite = true;
   } catch {
@@ -1277,6 +1417,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
 }
 
 export function runUninstallCommand(input: UninstallCommandInput): CliCommandOutput {
+  const effectivePlatform = input.platform !== undefined ? input.platform : process.platform;
   const nowMs = input.now !== undefined ? input.now() : Date.now();
   const userHome = resolveUserHome(input.env);
   const rawMfHome = resolveMilestoneFlowHome(input.env, userHome);
@@ -1296,23 +1437,33 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
 
   const ns = workspaceProjectNamespace(realWorkspace);
   const hookCfgPath = hookConfigFilePath(mfHome, input.host, ns);
-  const hostCfgPath = resolveHostConfigPath(input.host, realWorkspace, input.env, userHome);
+  const legacyCursor =
+    input.host === "grokbuild"
+      ? input.legacyCursor !== undefined
+        ? input.legacyCursor
+        : detectPersistedLegacyCursor(hookCfgPath)
+      : false;
+  const hostCfgPath = resolveHostConfigPath(input.host, realWorkspace, input.env, userHome, {
+    legacyCursor,
+  });
   if (hostCfgPath === null) {
     return failAction("uninstall", "host_config_not_regular");
   }
 
   const built = buildHookCommands({
     host: input.host,
-    binPath: defaultBinaryFilePath(mfHome),
+    binPath: defaultBinaryFilePath(mfHome, effectivePlatform),
     hookConfigPath: hookCfgPath,
     mfHome,
     includeHomeEnv: isHomeEnvExplicitlySet(input.env),
+    platform: effectivePlatform,
   });
   if (built === null) {
     return failAction("uninstall", "path_unquotable");
   }
 
-  if (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) {
+  const wsScoped = isWorkspaceScopedHost(input.host);
+  if (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) {
     return failAction("uninstall", "host_config_not_regular");
   }
   const existingHost = readExistingRegularFile(hostCfgPath);
@@ -1326,6 +1477,7 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
     rawText: existingHostContent,
     ns,
     marker: built.marker,
+    ...(legacyCursor ? { legacyCursor: true } : {}),
   });
   if (!removal.ok) {
     return failAction("uninstall", removal.error);
@@ -1336,7 +1488,17 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
     return failAction("uninstall", "write_failed");
   }
   const hookCfgExists = hookCfgRead.status === "ok";
-  const removedFiles: string[] = hookCfgExists ? [hookCfgPath] : [];
+  const deletesHostFile = removal.change === "removed" && removal.nextText === null && existingHostContent !== null;
+  const legacyOpenCode =
+    input.host === "opencode" ? inspectOwnedLegacyOpenCodePlugin(realWorkspace, built.marker) : null;
+  const removesLegacyOpenCode = legacyOpenCode !== null && legacyOpenCode.owned;
+  const plannedHostConfigChange =
+    removal.change === "unchanged" && removesLegacyOpenCode ? "removed" : removal.change;
+  const removedFiles: string[] = [
+    ...(hookCfgExists ? [hookCfgPath] : []),
+    ...(deletesHostFile ? [hostCfgPath] : []),
+    ...(removesLegacyOpenCode ? [legacyOpenCode.path] : []),
+  ];
 
   if (!input.apply) {
     return jsonOut({
@@ -1345,14 +1507,14 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
       applied: false,
       workspace: realWorkspace,
       hostConfigPath: hostCfgPath,
-      hostConfigChange: removal.change,
+      hostConfigChange: plannedHostConfigChange,
       backupPath: null,
       removedFiles,
     });
   }
 
   let backupPath: string | null = null;
-  let appliedHostConfigChange = removal.change;
+  let appliedHostConfigChange = plannedHostConfigChange;
   let appliedRemovedFiles = removedFiles;
   let mfHomeCreated = false;
   let configDirCreated = false;
@@ -1373,7 +1535,7 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
     lock = lockRes.handle;
 
     if (
-      (input.host === "agy" && !isAgyAgentsDirSafe(hostCfgPath)) ||
+      (wsScoped && !isWorkspaceHostSubdirSafe(realWorkspace, hostCfgPath)) ||
       !hostConfigUnchangedSince(hostCfgPath, existingHostContent)
     ) {
       return failAction("uninstall", "host_config_changed");
@@ -1384,6 +1546,7 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
       rawText: existingHostContent,
       ns,
       marker: built.marker,
+      ...(legacyCursor ? { legacyCursor: true } : {}),
     });
     if (!liveRemoval.ok) {
       return failAction("uninstall", liveRemoval.error);
@@ -1394,12 +1557,32 @@ export function runUninstallCommand(input: UninstallCommandInput): CliCommandOut
       return failAction("uninstall", "write_failed");
     }
     const liveHookExists = liveHookRead.status === "ok";
-    appliedHostConfigChange = liveRemoval.change;
-    appliedRemovedFiles = liveHookExists ? [hookCfgPath] : [];
+    const liveDeletesHostFile =
+      liveRemoval.change === "removed" && liveRemoval.nextText === null && existingHostContent !== null;
+    const liveLegacyOpenCode =
+      input.host === "opencode" ? inspectOwnedLegacyOpenCodePlugin(realWorkspace, built.marker) : null;
+    const liveRemovesLegacyOpenCode = liveLegacyOpenCode !== null && liveLegacyOpenCode.owned;
+    appliedHostConfigChange =
+      liveRemoval.change === "unchanged" && liveRemovesLegacyOpenCode ? "removed" : liveRemoval.change;
+    appliedRemovedFiles = [
+      ...(liveHookExists ? [hookCfgPath] : []),
+      ...(liveDeletesHostFile ? [hostCfgPath] : []),
+      ...(liveRemovesLegacyOpenCode ? [liveLegacyOpenCode.path] : []),
+    ];
 
-    if (liveRemoval.change !== "unchanged" && liveRemoval.nextText !== null && existingHostContent !== null) {
+    if (liveRemoval.change !== "unchanged" && existingHostContent !== null) {
       backupPath = writeBackupFile(hostCfgPath, existingHostContent, nowMs);
-      atomicWriteFile(hostCfgPath, liveRemoval.nextText, 0o600);
+      if (liveRemoval.nextText !== null) {
+        atomicWriteFile(hostCfgPath, liveRemoval.nextText, 0o600);
+      } else {
+        unlinkSync(hostCfgPath);
+      }
+    }
+    if (liveRemovesLegacyOpenCode) {
+      if (backupPath === null) {
+        backupPath = writeBackupFile(hostCfgPath, liveLegacyOpenCode.content, nowMs);
+      }
+      removeOwnedLegacyOpenCodePlugin(liveLegacyOpenCode.path);
     }
     if (liveHookExists) {
       unlinkSync(hookCfgPath);

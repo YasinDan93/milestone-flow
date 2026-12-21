@@ -1371,6 +1371,7 @@ const WEB_UI_JS = `
       { adapter_id: 'agy-cli', family: 'agy', role_kind: 'worker', label: 'Antigravity (AGY) CLI', label_zh: 'Antigravity (AGY) CLI', default_model: 'gemini-4-neon-medium', default_efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', label_zh: 'Gemini 4 Neon (XHigh)' }, { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', label_zh: 'Gemini 4 Neon (High)' }, { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', label_zh: 'Gemini 4 Neon (Medium)' }, { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', label_zh: 'Gemini 4 Neon (Low)' }] },
       { adapter_id: 'agy-reviewer', family: 'agy', role_kind: 'reviewer', label: 'Antigravity (AGY) Reviewer', label_zh: 'Antigravity (AGY) 审核器', default_model: 'gemini-4-neon-medium', default_efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', label_zh: 'Gemini 4 Neon (XHigh)' }, { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', label_zh: 'Gemini 4 Neon (High)' }, { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', label_zh: 'Gemini 4 Neon (Medium)' }, { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', label_zh: 'Gemini 4 Neon (Low)' }] },
       { adapter_id: 'grok-cli-reviewer', family: 'grok', role_kind: 'reviewer', label: 'Grok CLI Reviewer', label_zh: 'Grok CLI 审核器', default_model: 'grok-4.7', default_efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'grok-4.7', label: 'Grok 4.7', label_zh: 'Grok 4.7' }, { id: 'grok-4.6', label: 'Grok 4.6', label_zh: 'Grok 4.6' }, { id: 'grok-4.5', label: 'Grok 4.5', label_zh: 'Grok 4.5' }] },
+      { adapter_id: 'opencode-cli-reviewer', family: 'opencode', role_kind: 'reviewer', label: 'OpenCode CLI Reviewer', label_zh: 'OpenCode CLI 审核器', default_model: 'anthropic/claude-sonnet-4-6', default_efforts: ['low', 'medium', 'high'], models: [{ id: 'anthropic/claude-sonnet-4-6', label: 'Anthropic Claude Sonnet 4.6 (via OpenCode)', label_zh: 'Anthropic Claude Sonnet 4.6（via OpenCode）' }, { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）' }, { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）' }] },
       { adapter_id: 'host-self', family: 'host', role_kind: 'both', label: 'Active Host Default', label_zh: '跟随当前宿主默认', default_model: null, default_efforts: ['low', 'medium', 'high'], models: [] },
     ];
   }
@@ -1554,6 +1555,7 @@ const WEB_UI_JS = `
     'codex-cli-reviewer': { adapter_id: 'codex-cli-reviewer', label: '', model_id: 'gpt-6.3-astra', reasoning_effort: 'medium', purposes: 'card_review, plan_review' },
     'claude-cli-reviewer': { adapter_id: 'claude-cli-reviewer', label: '', model_id: 'claude-sonnet-5-5', reasoning_effort: 'medium', purposes: 'card_review, plan_review, design_adjudication' },
     'grok-cli-reviewer': { adapter_id: 'grok-cli-reviewer', label: '', model_id: 'grok-4.7', reasoning_effort: 'medium', purposes: 'card_review, plan_review' },
+    'opencode-cli-reviewer': { adapter_id: 'opencode-cli-reviewer', label: '', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'medium', purposes: 'card_review, plan_review' },
     'agy-reviewer': { adapter_id: 'agy-reviewer', label: '', model_id: 'gemini-4-neon-medium', reasoning_effort: 'medium', purposes: 'card_review' },
     'custom': { adapter_id: '', label: '', model_id: '', reasoning_effort: 'medium', purposes: 'card_review' },
   };
@@ -1985,7 +1987,7 @@ const WEB_UI_JS = `
     const sk = activeSettingsKey();
     const existingList = (sk && Array.isArray(state.externalPoolDrafts[sk])) ? state.externalPoolDrafts[sk] : [];
     const existingAdapters = new Set(existingList.map(x => x && x.adapter_id).filter(Boolean));
-    const preferredOrder = ['claude-cli-reviewer', 'codex-cli-reviewer', 'grok-cli-reviewer', 'agy-reviewer'];
+    const preferredOrder = ['claude-cli-reviewer', 'codex-cli-reviewer', 'grok-cli-reviewer', 'opencode-cli-reviewer', 'agy-reviewer'];
     const suggestedPreset = preferredOrder.find(id => !existingAdapters.has(id)) || 'claude-cli-reviewer';
     const tpl = REVIEWER_PRESETS[suggestedPreset] || REVIEWER_PRESETS['claude-cli-reviewer'];
     const nextModel = defaultModelForAdapter(tpl.adapter_id) || tpl.model_id;
@@ -2392,7 +2394,7 @@ const WEB_UI_JS = `
         \`
         : \`
           <div class="brand">
-            <h1>\${esc(t('ui.brand'))}\${publicBootstrap.app_version ? \` <span class="badge small" data-mf-version="1">v\${esc(publicBootstrap.app_version)}\${publicBootstrap.install_channel && publicBootstrap.install_channel !== 'source' ? ' · ' + esc(publicBootstrap.install_channel) : ''}</span>\` : ''}</h1>
+            <h1>\${esc(t('ui.brand'))}\${publicCfg.app_version ? \` <span class="badge small" data-mf-version="1">v\${esc(publicCfg.app_version)}\${publicCfg.install_channel && publicCfg.install_channel !== 'source' ? ' · ' + esc(publicCfg.install_channel) : ''}</span>\` : ''}</h1>
             <span>\${esc(t('ui.tagline'))}</span>
           </div>
         \`;
@@ -3862,8 +3864,9 @@ const WEB_UI_JS = `
                 <option value="codex-cli-reviewer" \${addD.preset === 'codex-cli-reviewer' ? 'selected' : ''}>Codex CLI (codex-cli-reviewer)</option>
                 <option value="agy-reviewer" \${addD.preset === 'agy-reviewer' ? 'selected' : ''}>Antigravity (AGY) CLI (agy-reviewer)</option>
                 <option value="grok-cli-reviewer" \${addD.preset === 'grok-cli-reviewer' ? 'selected' : ''}>Grok CLI (grok-cli-reviewer)</option>
+                <option value="opencode-cli-reviewer" \${addD.preset === 'opencode-cli-reviewer' ? 'selected' : ''}>OpenCode CLI (opencode-cli-reviewer)</option>
                 \${getAdapterCatalog()
-                  .filter(a => a.role_kind === 'reviewer' && !['claude-cli-reviewer', 'codex-cli-reviewer', 'agy-reviewer', 'grok-cli-reviewer'].includes(a.adapter_id))
+                  .filter(a => a.role_kind === 'reviewer' && !['claude-cli-reviewer', 'codex-cli-reviewer', 'agy-reviewer', 'grok-cli-reviewer', 'opencode-cli-reviewer'].includes(a.adapter_id))
                   .map(a => \`<option value="\${esc(a.adapter_id)}" \${addD.preset === a.adapter_id ? 'selected' : ''}>\${esc((isZh() ? a.label_zh : a.label) + ' (' + a.adapter_id + ')')}</option>\`)
                   .join('')}
                 <option value="custom" \${addD.preset === 'custom' ? 'selected' : ''}>\${esc(uiText('自定义 CLI 适配器…', 'Custom CLI Adapter…'))}</option>
