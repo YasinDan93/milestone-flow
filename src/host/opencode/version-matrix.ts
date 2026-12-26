@@ -1,5 +1,5 @@
 // OpenCode host version matrix.
-// Compatible range check (>= 1.0.0 and < 2.0.0); purely erasable TypeScript; zero regex literals.
+// Compatible range check (>= 1.0.0 and < 3.0.0); purely erasable TypeScript; zero regex literals.
 
 export interface OpenCodeVersionAssessment {
   readonly matrixRevision: string;
@@ -7,10 +7,11 @@ export interface OpenCodeVersionAssessment {
   readonly version: string | null;
 }
 
-export const OPENCODE_VERSION_MATRIX_REVISION = "mf-opencode-matrix-2026-12-20-v1";
+export const OPENCODE_VERSION_MATRIX_REVISION = "mf-opencode-matrix-2026-12-26-v2";
 
 export const SUPPORTED_OPENCODE_VERSIONS: readonly string[] = Object.freeze([
   "1.0.0",
+  "2.6.7",
 ]);
 
 function parseStrictUint(part: string): number | null {
@@ -30,18 +31,30 @@ function parseStrictUint(part: string): number | null {
   return Number.isSafeInteger(value) ? value : null;
 }
 
-function isSupportedOpenCodeVersion(version: string): boolean {
+function parseOpenCodeMajor(version: string): number | null {
   const parts = version.split(".");
   if (parts.length !== 3) {
-    return false;
+    return null;
   }
   const major = parseStrictUint(parts[0]!);
   const minor = parseStrictUint(parts[1]!);
   const patch = parseStrictUint(parts[2]!);
   if (major === null || minor === null || patch === null) {
+    return null;
+  }
+  return major;
+}
+
+function isSupportedOpenCodeVersion(version: string): boolean {
+  const major = parseOpenCodeMajor(version);
+  return major === 1 || major === 2;
+}
+
+export function isOpenCodeV2Version(version: unknown): boolean {
+  if (typeof version !== "string") {
     return false;
   }
-  return major === 1;
+  return parseOpenCodeMajor(version) === 2;
 }
 
 export function assessOpenCodeVersion(version: unknown): OpenCodeVersionAssessment {

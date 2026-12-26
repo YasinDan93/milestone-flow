@@ -1206,7 +1206,7 @@ function createCrossOsRedirectTrampoline(dataDir: string, pairingUrl: string): s
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="refresh" content="0;url=${safeAttrUrl}">
+<noscript><meta http-equiv="refresh" content="0;url=${safeAttrUrl}"></noscript>
 <title>Opening Milestone Flow…</title>
 </head>
 <body>

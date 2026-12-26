@@ -464,7 +464,7 @@ test('CONS-03: project registration, global vs project settings override, non-de
   }
 });
 
-test('CONS-04: zero-argv browser launcher never puts #pair= in process arguments across macOS, Linux, and Windows', () => {
+test('CONS-04: zero-argv browser launcher never puts #pair= in process arguments across macOS, Linux, and Windows', async () => {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'mf-standalone-open-')));
   const dataDir = join(tmp, 'data');
   mkdirSync(dataDir, { recursive: true });
@@ -524,6 +524,62 @@ test('CONS-04: zero-argv browser launcher never puts #pair= in process arguments
     assert.equal(winCall.opts.windowsVerbatimArguments, true);
     assert.ok(typeof winCall.opts.env?.MF_OPEN_URL_FILE === 'string' && winCall.opts.env.MF_OPEN_URL_FILE.includes('win&amp-data'));
     assert.equal(existsSync(winCall.opts.env.MF_OPEN_URL_FILE), true);
+    const winHtml = readFileSync(winCall.opts.env.MF_OPEN_URL_FILE, 'utf8');
+    assert.ok(winHtml.includes('<noscript><meta http-equiv="refresh"'), 'meta refresh must be inside noscript to avoid double-redirect race');
+    assert.ok(winHtml.includes('window.location.replace('));
+
+    // Verify GET / permits top-level document navigation from Windows/Linux file:// trampoline
+    // (`Sec-Fetch-Site: cross-site`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`)
+    // while strictly blocking cross-site fetch, iframe, missing metadata, /assets/*, and /api/v1/ui/session/pair!
+    const srv = createStandaloneConsoleServer({ dataDir, port: 0 });
+    const started = await srv.start();
+    try {
+      const expectedHost = new URL(started.endpoint).host;
+      const topNav = await srv.app.inject({
+        method: 'GET',
+        url: '/',
+        headers: {
+          host: expectedHost,
+          'sec-fetch-site': 'cross-site',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-dest': 'document',
+        },
+      });
+      assert.equal(topNav.statusCode, 200, topNav.body);
+      assert.ok(topNav.body.includes('/assets/app.js'));
+
+      const topNavNullOrigin = await srv.app.inject({
+        method: 'GET',
+        url: '/',
+        headers: {
+          host: expectedHost,
+          origin: 'null',
+          'sec-fetch-site': 'cross-site',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-dest': 'document',
+        },
+      });
+      assert.equal(topNavNullOrigin.statusCode, 200, topNavNullOrigin.body);
+
+      for (const [label, url, headers] of [
+        ['cross-site fetch GET /', '/', { host: expectedHost, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' }],
+        ['cross-site iframe GET /', '/', { host: expectedHost, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'iframe' }],
+        ['cross-site bare GET /', '/', { host: expectedHost, 'sec-fetch-site': 'cross-site' }],
+        ['cross-site evil Origin GET /', '/', { host: expectedHost, origin: 'http://evil.example', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }],
+        ['cross-site Host mismatch GET /', '/', { host: 'evil.example:55556', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }],
+        ['cross-site GET /assets/app.js', '/assets/app.js', { host: expectedHost, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }],
+        ['cross-site GET /assets/styles.css', '/assets/styles.css', { host: expectedHost, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }],
+      ]) {
+        const denied = await srv.app.inject({ method: 'GET', url, headers });
+        assert.equal(denied.statusCode, 403, `${label}: expected 403, got ${denied.statusCode}`);
+      }
+
+      const appJs = await srv.app.inject({ method: 'GET', url: '/assets/app.js', headers: { host: expectedHost } });
+      assert.equal(appJs.statusCode, 200);
+      assert.ok(appJs.body.includes("addEventListener('hashchange'"));
+    } finally {
+      await srv.stop();
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

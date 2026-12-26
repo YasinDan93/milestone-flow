@@ -13,6 +13,7 @@ import {
   assessClaudeAutonomousVersion,
   assessGrokAutonomousVersion,
   assessOpenCodeAutonomousVersion,
+  parseOpenCodeAutonomousVersion,
   type AutonomousVersionAssessment,
 } from '../autonomous-version-matrix.ts';
 import { resolveWindowsSystem32Exe } from '../codex/codex-worker-parsing.ts';
@@ -30,6 +31,8 @@ export interface CliDialectEnvContext {
   readonly base_env: NodeJS.ProcessEnv;
   readonly scratch_dir: string | null;
   readonly overlay_config_path: string | null;
+  readonly observed_version_line?: string | null;
+  readonly help_output?: string | null;
 }
 
 export interface CliDialectLaunchContext {
@@ -1126,6 +1129,7 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
     join(homedir(), '.local', 'bin', 'opencode'),
     '/opt/homebrew/bin/opencode',
     '/usr/local/bin/opencode',
+    ...(process.platform === 'darwin' ? ['/Applications/OpenCode.app/Contents/Resources/opencode-cli'] : []),
   ],
   version_argv: ['--version'],
   help_argv: ['run', '--help'],
@@ -1136,25 +1140,56 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
   usage_mode: 'anthropic_distinct',
   assess_version: assessOpenCodeAutonomousVersion,
   build_env: (ctx) => {
+    const parsedVer = ctx.observed_version_line ? parseOpenCodeAutonomousVersion(ctx.observed_version_line) : null;
+    const isV2 =
+      (parsedVer !== null && parsedVer.major >= 2) ||
+      (typeof ctx.help_output === 'string' && ctx.help_output.includes('--standalone'));
     const out: NodeJS.ProcessEnv = {
       ...ctx.base_env,
-      OPENCODE_PURE: '1',
+      OPENCODE_CONFIG_PROJECT_DISABLE: '1',
       OPENCODE_DISABLE_PROJECT_CONFIG: '1',
       OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
       OPENCODE_DISABLE_CLAUDE_CODE: '1',
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: '1',
+      OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1',
       OPENCODE_DISABLE_AUTOUPDATE: '1',
       OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
-      OPENCODE_PERMISSION: '{"*":"deny"}',
-      OPENCODE_CONFIG_CONTENT: JSON.stringify({
-        $schema: 'https://opencode.ai/config.json',
-        permission: { '*': 'deny' },
-        mcp: {},
-        plugin: [],
-        autoupdate: false,
-      }),
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      ...(isV2
+        ? {
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+              automations: false,
+              snapshots: false,
+              update: 'disable',
+              permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+              policies: [
+                { action: 'tool.use', resource: '*', effect: 'deny' },
+                { action: 'mcp.use', resource: '*', effect: 'deny' },
+                { action: 'skill.use', resource: '*', effect: 'deny' },
+                { action: 'plugin.use', resource: '*', effect: 'deny' },
+                { action: 'websearch.use', resource: '*', effect: 'deny' },
+              ],
+              mcp: { servers: {} },
+            }),
+          }
+        : {
+            OPENCODE_PURE: '1',
+            OPENCODE_PERMISSION: '{"*":"deny"}',
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+              $schema: 'https://opencode.ai/config.json',
+              permission: { '*': 'deny' },
+              mcp: {},
+              plugin: [],
+              autoupdate: false,
+            }),
+          }),
     };
     delete out.OPENCODE_CONFIG;
     delete out.OPENCODE_TUI_CONFIG;
+    if (isV2) {
+      delete out.OPENCODE_PURE;
+      delete out.OPENCODE_PERMISSION;
+    }
     // Preserve XDG_DATA_HOME / XDG_CACHE_HOME for auth.json while isolating config directories
     // so global or candidate plugins/MCPs/AGENTS.md cannot execute or merge into the reviewer.
     for (const key of ['XDG_DATA_HOME', 'XDG_CACHE_HOME'] as const) {
@@ -1178,9 +1213,21 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
   },
   build_argv: (packet, ctx) => {
     const argv: string[] = ['run', '--format', 'json'];
+    if (ctx.help_output.includes('--standalone')) {
+      argv.push('--standalone');
+    }
+    if (ctx.help_output.includes('--archived')) {
+      argv.push('--archived');
+    }
     const model = packet.model ?? ctx.default_model;
+    const hasInlineVariantSyntax =
+      !ctx.help_output.includes('--variant') && ctx.help_output.includes('provider/model#variant');
     if (model && model !== 'default' && model !== 'auto') {
-      argv.push('--model', model);
+      const effectiveModel =
+        packet.reasoning_effort && hasInlineVariantSyntax && !model.includes('#')
+          ? `${model}#${packet.reasoning_effort}`
+          : model;
+      argv.push('--model', effectiveModel);
     }
     if (packet.reasoning_effort && ctx.help_output.includes('--variant')) {
       argv.push('--variant', packet.reasoning_effort);

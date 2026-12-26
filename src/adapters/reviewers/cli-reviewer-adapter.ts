@@ -634,7 +634,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           if (overlayPath) {
             writeFileSync(overlayPath, '{}\n', { mode: 0o600 });
           }
-          const dialectEnv = activeDialect.build_env({
+          const probeDialectEnv = activeDialect.build_env({
             base_env: env,
             scratch_dir: scratchDir,
             overlay_config_path: overlayPath,
@@ -643,10 +643,17 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           const surface = discoverDialectCliSurface(
             exe,
             activeDialect,
-            dialectEnv,
+            probeDialectEnv,
             (argv) => isoSession.wrap(exe, argv),
             spawnCwd,
           );
+          const dialectEnv = activeDialect.build_env({
+            base_env: env,
+            scratch_dir: scratchDir,
+            overlay_config_path: overlayPath,
+            observed_version_line: surface.version_line,
+            help_output: surface.help_output,
+          });
           if (!surface.surface_ok) {
             const issues: string[] = [];
             if (!surface.version_line) issues.push('version_probe_failed');

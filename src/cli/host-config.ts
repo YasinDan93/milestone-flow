@@ -407,6 +407,7 @@ export interface OpenCodePluginRenderInput {
   readonly binPath: string;
   readonly hookConfigPath: string;
   readonly mfHome: string | null;
+  readonly apiVersion?: 1 | 2;
 }
 
 export function renderOpenCodePluginShim(input: OpenCodePluginRenderInput): string {
@@ -606,56 +607,266 @@ export function renderOpenCodePluginShim(input: OpenCodePluginRenderInput): stri
     "  });",
     "}",
     "",
-    "export default async function milestoneFlowPlugin(ctx) {",
-    "  const baseDir =",
-    '    (typeof ctx?.directory === "string" && ctx.directory) ||',
-    '    (typeof ctx?.worktree === "string" && ctx.worktree) ||',
-    '    "";',
-    "  return {",
-    '    "experimental.chat.system.transform": async (input, output) => {',
-    "      try {",
-    "        if (!output || !Array.isArray(output.system)) return;",
-    "        const sessionID = input?.sessionID ?? input?.session_id;",
-    '        const cwd = (typeof input?.cwd === "string" && input.cwd) || baseDir;',
-    "        const res = await invokeMilestoneFlowHook({",
-    '          event: "experimental.chat.system.transform",',
-    "          sessionID,",
-    "          cwd,",
-    "        });",
-    '        if (res && typeof res.additionalContext === "string" && res.additionalContext.length > 0) {',
-    "          output.system.push(res.additionalContext);",
-    "        }",
-    "      } catch {",
-    "        // Fail closed silently.",
-    "      }",
-    "    },",
-    '    "tool.execute.after": async (input, output) => {',
-    "      try {",
-    '        const tool = typeof input?.tool === "string" ? input.tool : "";',
-    "        const low = tool.toLowerCase();",
-    '        if (low !== "bash" && low !== "shell") return;',
-    '        const cwd = (typeof input?.cwd === "string" && input.cwd) || baseDir;',
-    "        await invokeMilestoneFlowHook({",
-    '          event: "tool.execute.after",',
-    "          sessionID: input?.sessionID ?? input?.session_id,",
-    "          callID: input?.callID ?? input?.call_id,",
-    "          tool,",
-    "          cwd,",
-    "          args: input?.args ?? {},",
-    '          output: typeof output?.output === "string" ? output.output : undefined,',
-    "          metadata: output?.metadata ?? undefined,",
-    "          exit: output?.exit,",
-    "          exitCode: output?.exitCode,",
-    "          exit_code: output?.exit_code,",
-    "          timeout: output?.timeout,",
-    "        });",
-    "      } catch {",
-    "        // Fail closed silently.",
-    "      }",
-    "    },",
-    "  };",
-    "}",
-    "",
+    ...(input.apiVersion === 2
+      ? [
+          "const MF_HOOK_MAX_TEXT_JSON_BYTES = 32 * 1024;",
+          "const MF_HOOK_MAX_STDIN_BYTES = 512 * 1024;",
+          'const MF_SIGNAL_AND_EXIT_KEYS = ["exit", "exitCode", "exit_code", "shellID", "background", "backgroundTaskId", "signal", "killed", "interrupted", "timedOut", "timeout", "aborted", "status"];',
+          'const MF_OBJECT_AND_TEXT_KEYS = ["output", ...MF_SIGNAL_AND_EXIT_KEYS];',
+          "",
+          "function clipJsonUtf8Bytes(value, maxJsonBytes) {",
+          '  if (typeof value !== "string") return undefined;',
+          '  if (maxJsonBytes <= 2) return "";',
+          '  if (Buffer.byteLength(JSON.stringify(value), "utf8") <= maxJsonBytes) return value;',
+          "  let lo = 0;",
+          "  let hi = Math.min(value.length, maxJsonBytes);",
+          "  while (lo < hi) {",
+          "    const mid = (lo + hi + 1) >>> 1;",
+          '    if (Buffer.byteLength(JSON.stringify(value.slice(0, mid)), "utf8") <= maxJsonBytes) {',
+          "      lo = mid;",
+          "    } else {",
+          "      hi = mid - 1;",
+          "    }",
+          "  }",
+          "  if (lo > 0) {",
+          "    const last = value.charCodeAt(lo - 1);",
+          "    if (last >= 0xd800 && last <= 0xdbff) lo -= 1;",
+          "  }",
+          "  return value.slice(0, lo);",
+          "}",
+          "",
+          "function pickSafeFields(obj, keys, maxTextJsonBytes) {",
+          '  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;',
+          "  const out = {};",
+          "  let count = 0;",
+          "  for (let i = 0; i < keys.length; i += 1) {",
+          "    const k = keys[i];",
+          "    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;",
+          "    const v = obj[k];",
+          '    if (k === "output") {',
+          '      if (typeof v === "string") {',
+          "        out[k] = clipJsonUtf8Bytes(v, maxTextJsonBytes);",
+          "        count += 1;",
+          "      }",
+          "      continue;",
+          "    }",
+          "    out[k] = v;",
+          "    count += 1;",
+          "  }",
+          "  return count > 0 ? out : undefined;",
+          "}",
+          "",
+          "function pickSafeShellArgs(rawArgs, maxCommandJsonBytes) {",
+          '  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return {};',
+          "  const out = {};",
+          '  if (typeof rawArgs.command === "string") {',
+          '    if (Buffer.byteLength(JSON.stringify(rawArgs.command), "utf8") > maxCommandJsonBytes) {',
+          "      return null;",
+          "    }",
+          "    out.command = rawArgs.command;",
+          "  }",
+          '  if (rawArgs.workdir !== undefined) {',
+          '    if (typeof rawArgs.workdir === "string" && Buffer.byteLength(JSON.stringify(rawArgs.workdir), "utf8") > 4096) {',
+          "      return null;",
+          "    }",
+          "    out.workdir = rawArgs.workdir;",
+          "  }",
+          '  if (Object.prototype.hasOwnProperty.call(rawArgs, "run_in_background")) {',
+          "    out.run_in_background = rawArgs.run_in_background;",
+          "  }",
+          '  if (Object.prototype.hasOwnProperty.call(rawArgs, "background")) {',
+          "    out.background = rawArgs.background;",
+          "  }",
+          "  return out;",
+          "}",
+          "",
+          "function extractBoundedContentText(content, maxTotalJsonBytes) {",
+          "  if (!Array.isArray(content) || maxTotalJsonBytes <= 0) return undefined;",
+          "  const parts = [];",
+          "  let used = 0;",
+          "  for (let i = 0; i < content.length && used < maxTotalJsonBytes; i += 1) {",
+          "    const item = content[i];",
+          '    if (!item || typeof item !== "object" || typeof item.text !== "string" || item.text.length === 0) continue;',
+          "    const remain = maxTotalJsonBytes - used;",
+          "    const piece = clipJsonUtf8Bytes(item.text, remain);",
+          '    if (typeof piece !== "string" || piece.length === 0) break;',
+          "    parts.push({ text: piece });",
+          '    used += Buffer.byteLength(JSON.stringify(piece), "utf8");',
+          "  }",
+          "  return parts.length > 0 ? parts : undefined;",
+          "}",
+          "",
+          "function buildBoundedToolAfterPayload(event, tool, cwd) {",
+          "  const safeArgs = pickSafeShellArgs(event?.input ?? event?.args, 128 * 1024);",
+          "  if (safeArgs === null) return null;",
+          "  const rawRes = event?.result;",
+          "  const rawOut = rawRes?.output;",
+          "  const rawEventOut = event?.output;",
+          "  const topSignals = pickSafeFields(event, MF_SIGNAL_AND_EXIT_KEYS, 0);",
+          "  const resSignals = pickSafeFields(rawRes, MF_SIGNAL_AND_EXIT_KEYS, 0);",
+          "  const budgets = [MF_HOOK_MAX_TEXT_JSON_BYTES, 16 * 1024, 4 * 1024, 0];",
+          "  for (let b = 0; b < budgets.length; b += 1) {",
+          "    const textCap = budgets[b];",
+          "    const safeOut =",
+          '      typeof rawOut === "string"',
+          "        ? clipJsonUtf8Bytes(rawOut, textCap)",
+          "        : pickSafeFields(rawOut, MF_OBJECT_AND_TEXT_KEYS, textCap);",
+          "    const hasResOutText =",
+          '      (typeof safeOut === "string" && safeOut.length > 0) ||',
+          '      (safeOut !== undefined && typeof safeOut === "object" && typeof safeOut.output === "string" && safeOut.output.length > 0);',
+          "    const safeEventOut =",
+          '      typeof rawEventOut === "string"',
+          "        ? hasResOutText ? undefined : clipJsonUtf8Bytes(rawEventOut, textCap)",
+          "        : pickSafeFields(rawEventOut, hasResOutText ? MF_SIGNAL_AND_EXIT_KEYS : MF_OBJECT_AND_TEXT_KEYS, textCap);",
+          "    const hasOutText =",
+          "      hasResOutText ||",
+          '      (typeof safeEventOut === "string" && safeEventOut.length > 0) ||',
+          '      (safeEventOut !== undefined && typeof safeEventOut === "object" && typeof safeEventOut.output === "string" && safeEventOut.output.length > 0);',
+          "    const safeResultMeta = pickSafeFields(",
+          "      rawRes?.metadata,",
+          "      hasOutText ? MF_SIGNAL_AND_EXIT_KEYS : MF_OBJECT_AND_TEXT_KEYS,",
+          "      textCap,",
+          "    );",
+          '    const hasResMetaText = safeResultMeta !== undefined && typeof safeResultMeta.output === "string" && safeResultMeta.output.length > 0;',
+          "    const safeEventMeta = pickSafeFields(",
+          "      event?.metadata,",
+          "      hasOutText || hasResMetaText ? MF_SIGNAL_AND_EXIT_KEYS : MF_OBJECT_AND_TEXT_KEYS,",
+          "      textCap,",
+          "    );",
+          '    const hasAnyText = hasOutText || hasResMetaText || (safeEventMeta !== undefined && typeof safeEventMeta.output === "string" && safeEventMeta.output.length > 0);',
+          "    const safeContent = !hasAnyText ? extractBoundedContentText(rawRes?.content, textCap) : undefined;",
+          "    const safeResult =",
+          "      resSignals !== undefined || safeOut !== undefined || safeResultMeta !== undefined || safeContent !== undefined",
+          "        ? {",
+          "            ...(resSignals ?? {}),",
+          "            ...(safeOut !== undefined ? { output: safeOut } : {}),",
+          "            ...(safeResultMeta !== undefined ? { metadata: safeResultMeta } : {}),",
+          "            ...(safeContent !== undefined ? { content: safeContent } : {}),",
+          "          }",
+          "        : undefined;",
+          "    const payload = {",
+          '      event: "tool.execute.after",',
+          "      sessionID: event?.sessionID ?? event?.session_id,",
+          "      callID: event?.id ?? event?.callID ?? event?.call_id,",
+          "      tool,",
+          "      cwd,",
+          "      args: safeArgs,",
+          "      ...(topSignals ?? {}),",
+          "      ...(safeEventOut !== undefined ? { output: safeEventOut } : {}),",
+          "      ...(safeResult !== undefined ? { result: safeResult } : {}),",
+          "      ...(safeEventMeta !== undefined ? { metadata: safeEventMeta } : {}),",
+          "    };",
+          '    if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= MF_HOOK_MAX_STDIN_BYTES) {',
+          "      return payload;",
+          "    }",
+          "  }",
+          "  return null;",
+          "}",
+          "",
+          "export default {",
+          '  id: "milestone-flow",',
+          "  async setup(ctx) {",
+          "    const baseDir =",
+          '      (typeof ctx?.location?.directory === "string" && ctx.location.directory) ||',
+          '      (typeof ctx?.location?.project?.directory === "string" && ctx.location.project.directory) ||',
+          '      (typeof ctx?.directory === "string" && ctx.directory) ||',
+          '      (typeof ctx?.worktree === "string" && ctx.worktree) ||',
+          '      "";',
+          '    await ctx.session.hook("context", async (event) => {',
+          "      try {",
+          "        if (!event || !Array.isArray(event.system)) return;",
+          "        const sessionID = event?.sessionID ?? event?.session_id;",
+          "        const messageID = event?.messageID ?? event?.message_id;",
+          "        const cwd =",
+          '          (typeof event?.cwd === "string" && event.cwd) ||',
+          '          (typeof event?.directory === "string" && event.directory) ||',
+          "          baseDir;",
+          "        const res = await invokeMilestoneFlowHook({",
+          '          event: "session.context",',
+          "          sessionID,",
+          '          ...(messageID !== undefined ? { messageID } : {}),',
+          "          cwd,",
+          "        });",
+          '        if (res && typeof res.additionalContext === "string" && res.additionalContext.length > 0) {',
+          '          event.system.push({ type: "text", text: res.additionalContext });',
+          "        }",
+          "      } catch {",
+          "        // Fail closed silently.",
+          "      }",
+          "    });",
+          '    await ctx.tool.hook("execute.after", async (event) => {',
+          "      try {",
+          '        const tool = typeof event?.tool === "string" ? event.tool : "";',
+          "        const low = tool.toLowerCase();",
+          '        if (low !== "bash" && low !== "shell") return;',
+          "        const cwd =",
+          '          (typeof event?.cwd === "string" && event.cwd) ||',
+          '          (typeof event?.directory === "string" && event.directory) ||',
+          "          baseDir;",
+          "        const payload = buildBoundedToolAfterPayload(event, tool, cwd);",
+          "        if (payload !== null) {",
+          "          await invokeMilestoneFlowHook(payload);",
+          "        }",
+          "      } catch {",
+          "        // Fail closed silently.",
+          "      }",
+          "    });",
+          "  },",
+          "};",
+          "",
+        ]
+      : [
+          "export default async function milestoneFlowPlugin(ctx) {",
+          "  const baseDir =",
+          '    (typeof ctx?.directory === "string" && ctx.directory) ||',
+          '    (typeof ctx?.worktree === "string" && ctx.worktree) ||',
+          '    "";',
+          "  return {",
+          '    "experimental.chat.system.transform": async (input, output) => {',
+          "      try {",
+          "        if (!output || !Array.isArray(output.system)) return;",
+          "        const sessionID = input?.sessionID ?? input?.session_id;",
+          '        const cwd = (typeof input?.cwd === "string" && input.cwd) || baseDir;',
+          "        const res = await invokeMilestoneFlowHook({",
+          '          event: "experimental.chat.system.transform",',
+          "          sessionID,",
+          "          cwd,",
+          "        });",
+          '        if (res && typeof res.additionalContext === "string" && res.additionalContext.length > 0) {',
+          "          output.system.push(res.additionalContext);",
+          "        }",
+          "      } catch {",
+          "        // Fail closed silently.",
+          "      }",
+          "    },",
+          '    "tool.execute.after": async (input, output) => {',
+          "      try {",
+          '        const tool = typeof input?.tool === "string" ? input.tool : "";',
+          "        const low = tool.toLowerCase();",
+          '        if (low !== "bash" && low !== "shell") return;',
+          '        const cwd = (typeof input?.cwd === "string" && input.cwd) || baseDir;',
+          "        await invokeMilestoneFlowHook({",
+          '          event: "tool.execute.after",',
+          "          sessionID: input?.sessionID ?? input?.session_id,",
+          "          callID: input?.callID ?? input?.call_id,",
+          "          tool,",
+          "          cwd,",
+          "          args: input?.args ?? {},",
+          '          output: typeof output?.output === "string" ? output.output : undefined,',
+          "          metadata: output?.metadata ?? undefined,",
+          "          exit: output?.exit,",
+          "          exitCode: output?.exitCode,",
+          "          exit_code: output?.exit_code,",
+          "          timeout: output?.timeout,",
+          "        });",
+          "      } catch {",
+          "        // Fail closed silently.",
+          "      }",
+          "    },",
+          "  };",
+          "}",
+          "",
+        ]),
   ].join("\n");
 }
 
@@ -672,6 +883,159 @@ export function isOwnedOpenCodePlugin(rawText: string, marker: string): boolean 
     }
   }
   return false;
+}
+
+/** Produce two same-length masked views of JS source without regex:
+ * - `noComments`: comments replaced with spaces (preserving `\n`), string literals intact
+ * - `codeOnly`: comments AND string/template literal interiors replaced with spaces (preserving quotes & `\n`) */
+function maskJsCommentsAndStringsForStructureCheck(src: string): {
+  readonly noComments: string;
+  readonly codeOnly: string;
+} {
+  const noComments: string[] = [];
+  const codeOnly: string[] = [];
+  let i = 0;
+  const n = src.length;
+  const maskSpan = (slice: string): string => {
+    let masked = "";
+    for (let k = 0; k < slice.length; k += 1) {
+      masked += slice[k] === "\n" ? "\n" : " ";
+    }
+    return masked;
+  };
+  while (i < n) {
+    const ch = src[i]!;
+    const next = i + 1 < n ? src[i + 1] : "";
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (src[j] === q) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      const rawLit = src.slice(i, j);
+      noComments.push(rawLit);
+      if (rawLit.length >= 2 && rawLit[rawLit.length - 1] === q) {
+        codeOnly.push(q + maskSpan(rawLit.slice(1, -1)) + q);
+      } else {
+        codeOnly.push(q + maskSpan(rawLit.slice(1)));
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      let j = i + 2;
+      while (j < n && src[j] !== "\n") {
+        j += 1;
+      }
+      const masked = maskSpan(src.slice(i, j));
+      noComments.push(masked);
+      codeOnly.push(masked);
+      i = j;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let j = i + 2;
+      while (j + 1 < n && !(src[j] === "*" && src[j + 1] === "/")) {
+        j += 1;
+      }
+      j = j + 1 < n ? j + 2 : n;
+      const masked = maskSpan(src.slice(i, j));
+      noComments.push(masked);
+      codeOnly.push(masked);
+      i = j;
+      continue;
+    }
+    noComments.push(ch);
+    codeOnly.push(ch);
+    i += 1;
+  }
+  return { noComments: noComments.join(""), codeOnly: codeOnly.join("") };
+}
+
+function findCodePrefixedMatch(
+  noComments: string,
+  codeOnly: string,
+  fullNeedle: string,
+  codePrefix: string,
+  fromIndex: number,
+): number {
+  let cursor = fromIndex;
+  while (cursor < noComments.length) {
+    const idx = noComments.indexOf(fullNeedle, cursor);
+    if (idx < 0) {
+      return -1;
+    }
+    if (codeOnly.slice(idx, idx + codePrefix.length) === codePrefix) {
+      return idx;
+    }
+    cursor = idx + 1;
+  }
+  return -1;
+}
+
+/** Verify structural OpenCode plugin export API (default export + plugin ID + hook bindings in actual JS code tokens) without regex. */
+export function hasValidOpenCodePluginStructure(rawText: string, isV2: boolean): boolean {
+  const { noComments, codeOnly } = maskJsCommentsAndStringsForStructureCheck(rawText);
+  if (isV2) {
+    if (codeOnly.includes("export default async function milestoneFlowPlugin")) {
+      return false;
+    }
+    const exportIdx = codeOnly.indexOf("export default {");
+    if (exportIdx < 0) {
+      return false;
+    }
+    const idIdx = findCodePrefixedMatch(noComments, codeOnly, 'id: "milestone-flow"', "id: ", exportIdx);
+    if (idIdx < 0) {
+      return false;
+    }
+    const setupIdx = codeOnly.indexOf("async setup(ctx)", idIdx);
+    if (setupIdx < 0) {
+      return false;
+    }
+    const ctxHookIdx = findCodePrefixedMatch(
+      noComments,
+      codeOnly,
+      'ctx.session.hook("context"',
+      "ctx.session.hook(",
+      setupIdx,
+    );
+    const toolHookIdx = findCodePrefixedMatch(
+      noComments,
+      codeOnly,
+      'ctx.tool.hook("execute.after"',
+      "ctx.tool.hook(",
+      setupIdx,
+    );
+    return ctxHookIdx > setupIdx && toolHookIdx > setupIdx;
+  }
+  const v2ExportIdx = codeOnly.indexOf("export default {");
+  if (
+    v2ExportIdx >= 0 &&
+    findCodePrefixedMatch(noComments, codeOnly, 'id: "milestone-flow"', "id: ", v2ExportIdx) >= 0
+  ) {
+    return false;
+  }
+  const fnIdx = codeOnly.indexOf("export default async function milestoneFlowPlugin(ctx)");
+  if (fnIdx < 0) {
+    return false;
+  }
+  const sysIdx = findCodePrefixedMatch(
+    noComments,
+    codeOnly,
+    '"experimental.chat.system.transform"',
+    '"',
+    fnIdx,
+  );
+  const toolIdx = findCodePrefixedMatch(noComments, codeOnly, '"tool.execute.after"', '"', fnIdx);
+  return sysIdx > fnIdx && toolIdx > fnIdx;
 }
 
 function mergeOpenCodeHostConfig(

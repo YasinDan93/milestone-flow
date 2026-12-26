@@ -28,7 +28,10 @@ import { runCodexHookEntry } from '../../src/host/codex/hook-entry.ts';
 import { runGrokBuildHookEntry } from '../../src/host/grokbuild/hook-entry.ts';
 import { assessGrokBuildVersion } from '../../src/host/grokbuild/version-matrix.ts';
 import { runOpenCodeHookEntry } from '../../src/host/opencode/hook-entry.ts';
-import { assessOpenCodeVersion } from '../../src/host/opencode/version-matrix.ts';
+import {
+  assessOpenCodeVersion,
+  isOpenCodeV2Version,
+} from '../../src/host/opencode/version-matrix.ts';
 import { setWorkspaceHostGrant } from '../../src/host/shared/workspace-runtime.ts';
 import { foundationMigration, initializeDatabase } from '../../src/storage/project-store.ts';
 import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
@@ -594,13 +597,16 @@ test('HOST-AGY-01: AGY thin hook enforces protojson, fingerprint dedup, single s
 test('HOST-OPENCODE-01: OpenCode thin hook enforces fail-closed config/version/exit-code, migrates legacy 3-host SQLite table, and logs zero plaintext', () => {
   const sb = createSandboxRoot();
   try {
-    // Version range boundaries (>= 1.0.0 and < 2.0.0)
-    for (const v of ['1.0.0', '1.0.1', '1.25.3']) {
+    // Version range boundaries (>= 1.0.0 and < 3.0.0)
+    for (const v of ['1.0.0', '1.0.1', '1.25.3', '2.0.0', '2.6.7']) {
       assert.equal(assessOpenCodeVersion(v).status, 'supported', `expected ${v} supported`);
     }
-    for (const v of ['0.9.9', '2.0.0', '1.0', '1.0.0-beta', 'v1.0.0', '01.0.0', '1.0.0 ', '', null, 1]) {
+    for (const v of ['0.9.9', '3.0.0', '1.0', '1.0.0-beta', 'v1.0.0', '01.0.0', '1.0.0 ', '', null, 1]) {
       assert.equal(assessOpenCodeVersion(v).status, 'unsupported', `expected ${JSON.stringify(v)} unsupported`);
     }
+    assert.equal(isOpenCodeV2Version('1.19.5'), false);
+    assert.equal(isOpenCodeV2Version('2.6.7'), true);
+    assert.equal(isOpenCodeV2Version('3.0.0'), false);
 
     const auditLog = join(sb.logDir, 'opencode.jsonl');
     const cfgPath = join(sb.cfgDir, 'opencode.json');
@@ -823,6 +829,169 @@ test('HOST-OPENCODE-01: OpenCode thin hook enforces fail-closed config/version/e
     assert.equal(auditText.includes('OC_SECRET_PROMPT_NEVER_ECHO'), false);
     assert.equal(auditText.includes('OC_CMD_SECRET'), false);
     assert.equal(auditText.includes('OC_OUTPUT_SECRET_OK'), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('HOST-OPENCODE-02: OpenCode 2.x (2.6.7) shell object output mapping fails closed on shellID, signal/killed, status=error, exitCode=null, and conflicts', () => {
+  const sb = createSandboxRoot();
+  try {
+    const auditLog = join(sb.logDir, 'opencode-v2.jsonl');
+    const cfgPath = join(sb.cfgDir, 'opencode-v2.json');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: sb.workspace,
+        authenticatedPrincipal: 'owner:local',
+        opencodeVersion: '2.6.7',
+        auditLog,
+        storageRoot: sb.mfHome,
+      }),
+    );
+    const { dbPath } = seedAuthorizedProject(sb.workspace, 'owner:local');
+
+    // session.context works cleanly under opencodeVersion 2.6.7
+    const ctxV2 = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'session.context',
+        sessionID: 'oc2-sess-1',
+        messageID: 'oc2-msg-1',
+        cwd: sb.workspace,
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ctxV2.exitCode, 0);
+    assert.equal(ctxV2.reason, 'injected');
+    assert.ok(JSON.parse(ctxV2.stdout).additionalContext.includes('[milestone-flow]'));
+
+    // OpenCode 2.6.7 completed shell tool output object ({ exitCode, output }) for exit 0 and exit 7
+    const okZero = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc2-sess-1',
+        id: 'oc2-call-0',
+        tool: 'shell',
+        cwd: sb.workspace,
+        input: { command: 'npm test', workdir: '.' },
+        status: 'completed',
+        result: {
+          output: { exitCode: 0, output: 'OC2_PASS_SECRET' },
+        },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(okZero.exitCode, 0);
+    assert.equal(okZero.reason, 'recorded');
+
+    const okSeven = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc2-sess-1',
+        callID: 'oc2-call-7',
+        tool: 'shell',
+        cwd: sb.workspace,
+        args: { command: 'exit 7' },
+        status: 'completed',
+        result: {
+          output: { exitCode: 7, output: 'OC2_FAIL_7_SECRET' },
+          content: [{ type: 'text', text: 'fallback' }],
+        },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(okSeven.exitCode, 0);
+    assert.equal(okSeven.reason, 'recorded');
+
+    // R4 P2-03: split exitCode & output text across layers must preserve output_excerpt (never shadowed by object choice)
+    const splitMeta = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc2-sess-1',
+        callID: 'oc2-call-split-meta',
+        tool: 'shell',
+        cwd: sb.workspace,
+        args: { command: 'echo split-meta' },
+        status: 'completed',
+        metadata: { exitCode: 0 },
+        result: { metadata: { output: 'R4_SPLIT_META_TEXT' } },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(splitMeta.exitCode, 0);
+    assert.equal(splitMeta.reason, 'recorded');
+
+    const splitOut = runOpenCodeHookEntry({
+      argv: ['--config', cfgPath],
+      stdinText: JSON.stringify({
+        event: 'tool.execute.after',
+        sessionID: 'oc2-sess-1',
+        callID: 'oc2-call-split-out',
+        tool: 'shell',
+        cwd: sb.workspace,
+        args: { command: 'echo split-out' },
+        status: 'completed',
+        output: { output: 'R4_SPLIT_OUT_TEXT' },
+        result: { output: { exitCode: 0 } },
+      }),
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(splitOut.exitCode, 0);
+    assert.equal(splitOut.reason, 'recorded');
+
+    // Fail-closed 2.6.7 edge cases
+    for (const [label, payload, expectedReason] of [
+      ['background shellID present', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'bg-1', tool: 'shell', cwd: sb.workspace, input: { command: 'npm run dev' }, status: 'completed', result: { output: { shellID: 'sh_123', exitCode: 0, output: 'running' } } }, 'background_command'],
+      ['signal killed shell', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'sig-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 99' }, status: 'completed', result: { output: { exitCode: 137, signal: 'SIGKILL', output: '' } } }, 'interrupted'],
+      ['killed reason present', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'kill-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 99' }, status: 'completed', result: { output: { exitCode: 124, killed: 'timeout', output: '' } } }, 'interrupted'],
+      ['status error fails closed even with metadata exit', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'err-1', tool: 'shell', cwd: sb.workspace, input: { command: 'ls' }, status: 'error', metadata: { exit: 0 } }, 'exit_code_unavailable'],
+      ['explicit exitCode null fails closed even with metadata exit', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'null-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', result: { output: { exitCode: null, output: '' }, metadata: { exit: 0 } } }, 'exit_code_unavailable'],
+      ['conflicting result.output.exitCode vs metadata.exit', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'conf-1', tool: 'shell', cwd: sb.workspace, input: { command: 'npm test' }, status: 'completed', result: { output: { exitCode: 0, output: 'ok' }, metadata: { exit: 2 } } }, 'exit_code_unavailable'],
+      ['metadata.signal fails closed as interrupted (R2 P3-4)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'msig-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', metadata: { exit: 0, signal: 'SIGTERM' } }, 'interrupted'],
+      ['metadata.killed fails closed as interrupted (R2 P3-4)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'mkill-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', metadata: { exit: 0, killed: 'timeout' } }, 'interrupted'],
+      ['metadata.status=timeout fails closed as interrupted (R2 P3-4)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'mstat-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', metadata: { exit: 0, status: 'timeout' } }, 'interrupted'],
+      ['result.output.status=timeout fails closed as interrupted (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'ostat-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', result: { output: { exitCode: 0, status: 'timeout', output: '' } } }, 'interrupted'],
+      ['metadata.exitCode=null fails closed even with valid result.output.exitCode (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'mnull-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', result: { output: { exitCode: 0, output: 'ok' }, metadata: { exitCode: null } } }, 'exit_code_unavailable'],
+      ['two-layer metadata exitCode conflict fails closed (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'mconf-1', tool: 'shell', cwd: sb.workspace, input: { command: 'npm test' }, status: 'completed', metadata: { exitCode: 7 }, result: { metadata: { exitCode: 0 } } }, 'exit_code_unavailable'],
+      ['outer metadata.killed with empty inner result.metadata fails closed (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'okill-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', metadata: { killed: true }, result: { output: { exitCode: 0, output: '' }, metadata: {} } }, 'interrupted'],
+      ['top-level signal fails closed as interrupted (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'tsig-1', tool: 'shell', cwd: sb.workspace, input: { command: 'sleep 9' }, status: 'completed', signal: 'SIGTERM', result: { output: { exitCode: 0, output: '' } } }, 'interrupted'],
+      ['top-level conflicting exitCode fails closed (R3 P2-01)', { event: 'tool.execute.after', sessionID: 'oc2-sess-1', id: 'tconf-1', tool: 'shell', cwd: sb.workspace, input: { command: 'npm test' }, status: 'completed', exitCode: 9, result: { output: { exitCode: 0, output: '' } } }, 'exit_code_unavailable'],
+    ]) {
+      const r = runOpenCodeHookEntry({
+        argv: ['--config', cfgPath],
+        stdinText: JSON.stringify(payload),
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(r.exitCode, 0, label);
+      assert.equal(r.reason, expectedReason, label);
+    }
+
+    const dbCheck = openCompatSqlite(dbPath, { readonly: true });
+    const rows = dbCheck
+      .prepare('SELECT host, event_id, exit_code, output_excerpt FROM host_command_observations ORDER BY event_id ASC')
+      .all();
+    dbCheck.close();
+    assert.deepEqual(rows, [
+      { host: 'opencode', event_id: 'opencode:oc2-sess-1:oc2-call-0', exit_code: 0, output_excerpt: 'OC2_PASS_SECRET' },
+      { host: 'opencode', event_id: 'opencode:oc2-sess-1:oc2-call-7', exit_code: 7, output_excerpt: 'OC2_FAIL_7_SECRET' },
+      { host: 'opencode', event_id: 'opencode:oc2-sess-1:oc2-call-split-meta', exit_code: 0, output_excerpt: 'R4_SPLIT_META_TEXT' },
+      { host: 'opencode', event_id: 'opencode:oc2-sess-1:oc2-call-split-out', exit_code: 0, output_excerpt: 'R4_SPLIT_OUT_TEXT' },
+    ]);
+
+    const auditText = readFileSync(auditLog, 'utf8');
+    assert.equal(auditText.includes('OC2_PASS_SECRET'), false);
+    assert.equal(auditText.includes('OC2_FAIL_7_SECRET'), false);
   } finally {
     sb.cleanup();
   }

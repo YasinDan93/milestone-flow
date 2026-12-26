@@ -13,16 +13,38 @@
 
 ---
 
+## 快速上手（3 步驟）
+
+需要 **Node.js ≥ 22.18**（建議 Node 24 LTS）或 **Bun ≥ 1.3.14**——零原生編譯相依、零 `postinstall` 腳本：
+
+```sh
+# 1. 透過 npm 全域安裝
+npm install -g milestone-flow
+
+# 2. 在目標專案目錄下先預覽、再套用自動偵測的 MCP + 宿主掛鉤設定
+cd /絕對路徑/專案目錄
+milestone-flow setup
+milestone-flow setup --apply
+
+# 3. 依輸出提示在宿主中登記 MCP（OpenCode 2.x 可直接於專案目錄下執行輸出的 `opencode mcp add ...` 指令，若僅裝桌面版會自動印出內建 `opencode-cli` 路徑），
+#    再啟動本機 Web UI 控制台：
+milestone-flow serve --workspace /絕對路徑/專案目錄 --open
+```
+
+`milestone-flow setup` 會離線自動偵測本機已安裝宿主與版本（含 macOS `OpenCode.app` 內建 `opencode-cli`），若工作區已繫結主體則自動沿用（僅於確認空白工作區時預設 `owner:local`），預設僅執行零寫入空跑預覽，`--apply` 嚴格委託既有 `install` 依序執行，不擅自修改使用者的 `opencode.json` 或 `AGENTS.md`。若將 OpenCode 由 `1.x` 升級至 `2.x`，請重跑 `milestone-flow setup --host opencode --apply` 將工作區外掛升級為 v2 API（OpenCode 2.x 中逾時後轉背景 `shellID` 之前景指令依 `background_command` 失敗關閉，不記入已完成觀測）。提示：`milestone-flow serve` 啟動的獨立控制台透過 Web UI 自主編排交付；薄宿主掛鉤（上下文注入與指令觀測落庫）僅在包含 `project_meta` 的正式／手動模式專案庫（例如 `milestone-flow init --apply` 初始化的工作區）上啟用，對獨立控制台工作區執行 `setup` 時 `notes` 會附帶 `standalone_console_hooks_require_project_meta`。
+
+---
+
 ## 支援的宿主與版本區間矩陣
 
-薄掛鉤採用**受限版本區間比對**（下表分別列出接受區間與實測版本）。若宣告的宿主版本超出接受區間，掛鉤會靜默停用（退出碼恆為 `0`、`stderr` 為空）。**注意**：掛鉤信任安裝時透過 `--host-version` 宣告的版本，執行掛鉤時不會探測宿主實際版本。
+薄掛鉤採用**受限版本區間比對**（下表分別列出接受區間與實測版本）。若宣告的宿主版本超出接受區間，掛鉤會靜默停用（退出碼恆為 `0`、`stderr` 為空）。**注意**：掛鉤信任安裝時透過 `--host-version` 宣告的版本（`milestone-flow setup` 會自動偵測並填入），執行掛鉤時不會探測宿主實際版本。
 
 | 宿主 | 矩陣修訂版 | 接受版本區間 | 實測版本 |
 | --- | --- | --- | --- |
 | Claude Code | `mf-claude-code-matrix-2026-12-10-v2` | `>= 2.1.340` 且 `< 3.0.0` | `2.1.340` |
 | Codex CLI | `mf-codex-cli-matrix-2026-12-10-v2` | `>= 0.174.0-alpha.17` 且 `< 0.175.0`（僅接受 `-alpha.N` 後綴） | `0.174.0-alpha.17` |
 | Antigravity / AGY | `mf-agy-matrix-2026-12-10-v2` | `>= 1.4.10` 且 `< 2.0.0`，或 `>= 2.39.0` 且 `< 3.0.0` | `1.4.10`, `2.39.0` |
-| OpenCode | `mf-opencode-matrix-2026-12-20-v1` | `>= 1.0.0` 且 `< 2.0.0`（macOS / Linux / Windows 原生支援） | `1.0.0` |
+| OpenCode | `mf-opencode-matrix-2026-12-26-v2` | `>= 1.0.0` 且 `< 3.0.0`（macOS / Linux / Windows 原生支援） | `1.0.0`, `2.6.7` |
 | Cursor / Grok Build | `mf-grokbuild-matrix-2026-12-20-v1` | `>= 1.0.0` 且 `< 2.0.0`（macOS / Linux / Windows 原生支援） | `1.0.67` |
 
 執行 `milestone-flow --version` 可檢視內建版本矩陣。
@@ -75,8 +97,8 @@ milestone-flow install --host codex --workspace /絕對路徑/專案目錄 --pri
 # Antigravity / AGY（macOS/Linux；於 <工作區>/.agents/hooks.json 寫入獨立 "milestone-flow" 群組）
 milestone-flow install --host agy --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.4.10 --apply
 
-# OpenCode（macOS/Linux/Windows；於 <工作區>/.opencode/plugins/milestone-flow.js 產生非同步零相依 ESM 外掛）
-milestone-flow install --host opencode --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.0.0 --apply
+# OpenCode（macOS/Linux/Windows；於 <工作區>/.opencode/plugins/milestone-flow.js 產生非同步零相依 ESM 外掛；2.x 輸出 v2 外掛 API，1.x 維持 v1 相容）
+milestone-flow install --host opencode --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 2.6.7 --apply
 
 # Cursor / Grok Build（macOS/Linux/Windows；預設寫入 <工作區>/.grok/hooks/milestone-flow.json 記錄指令觀測，支援別名 `--host cursor`；加 `--legacy-cursor` 寫入 <工作區>/.cursor/hooks.json）
 milestone-flow install --host grokbuild --workspace /絕對路徑/專案目錄 --principal owner:local --host-version 1.0.67 --apply
@@ -96,7 +118,7 @@ milestone-flow install --host cursor --workspace /絕對路徑/專案目錄 --pr
 
 ### 3. 手動登記本機 `stdio` MCP（6 個核心工具）
 
-將 `install` 印出的 `mcpServerCommand` 依 [templates/mcp-configs/](templates/mcp-configs/) 範本登記到你的開發工具，並將通用代理規則（[templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md)）加入專案規則檔。針對從零設計或複雜交付，亦可選擇性附加 5 階段漸進式架構設計範本（[templates/DESIGN-ARCHITECT-SKILL.md](templates/DESIGN-ARCHITECT-SKILL.md)／[zh-CN](templates/DESIGN-ARCHITECT-SKILL.zh-CN.md)，於目標、技術棧／資料庫、UI 偏好、驗證指令與拆卡提供 3 項附優缺點之方案，並可選接唯讀記憶 MCP），透過 `milestone-flow plan validate` 預檢後再交由真人核准：
+將 `install` 印出的 `mcpServerCommand` 依 [templates/mcp-configs/](templates/mcp-configs/) 範本登記到你的開發工具（OpenCode 2.x 使用 `opencode-v2.json` 或直接執行輸出的 `opencode mcp add` 指令，OpenCode 1.x 使用 `opencode.json`），並將通用代理規則（[templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md)）加入專案規則檔。針對從零設計或複雜交付，亦可選擇性附加 5 階段漸進式架構設計範本（[templates/DESIGN-ARCHITECT-SKILL.md](templates/DESIGN-ARCHITECT-SKILL.md)／[zh-CN](templates/DESIGN-ARCHITECT-SKILL.zh-CN.md)，於目標、技術棧／資料庫、UI 偏好、驗證指令與拆卡提供 3 項附優缺點之方案，並可選接唯讀記憶 MCP），透過 `milestone-flow plan validate` 預檢後再交由真人核准：
 
 | 工具名稱 | 用途 | 是否寫入 | 模型呼叫 |
 | --- | --- | --- | --- |
@@ -209,7 +231,7 @@ milestone-flow uninstall --host claude-code --workspace /絕對路徑/專案目�
 - **Windows 不支援掛鉤與 WSL2 Docker 權限前提**：Windows 掛鉤安裝會直接拒絕並回傳 `hooks_unsupported_on_windows`，請改用 `milestone-flow install --host mcp` 與 `milestone-flow doctor --host mcp --workspace <目錄>`。Windows 上的手動模式容器審查透過 WSL2 Docker／Podman 橋接（可選 `--wsl-distro`）執行，請確保預設 WSL2 使用者具備容器守護程序套接字存取權限（例如加入 `docker` 群組）；實體 Windows 11 + WSL2 Docker 端對端審查（純 Node 與編譯 `windows-x64.exe` 單檔，落庫 `isolation_mode: "wsl2_docker"`）已完成實機驗證。
 - **AGY 掛鉤設定位於工作區內**：AGY 讀取 `<工作區>/.agents/hooks.json`，位於模型可寫目錄內。
 - **無沙箱宿主風險**：在未啟用容器或沙箱隔離的宿主中，模型仍可能直接改動工作區檔案（`mf_get_presentation` 會於驗收前透過防 TOCTOU 摘要檢核攔截漂移）。
-- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫（含 npm 發行套件）與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`/`serve`/`open`/`status`/`stop`/`restart`/`upgrade`/`install-launcher`）、獨立本機多專案 Web UI 控制台、三端薄掛鉤、手動模式人工審查／驗收、跨平台多 CLI 審查方言、漸進式架構設計範本、本機 `stdio` MCP 服務與容器隔離模組。
+- **公開套件與單檔二進位檔覆蓋範圍**：本公開倉庫（含 npm 發行套件）與編譯產出的 `milestone-flow` 單檔二進位檔皆覆蓋統一 CLI（`version`/`setup`/`hook`/`install`/`uninstall`/`doctor`/`trim`/`mcp`/`plan validate`/`init`/`approve`/`review`/`accept`/`revoke`/`serve`/`open`/`status`/`stop`/`restart`/`upgrade`/`install-launcher`）、獨立本機多專案 Web UI 控制台、五端薄掛鉤、手動模式人工審查／驗收、跨平台多 CLI 審查方言、漸進式架構設計範本、本機 `stdio` MCP 服務與容器隔離模組。
 - **手動模式檢查隔離平台範圍**：`milestone-flow review --pass --apply` 於 macOS 預設透過 Seatbelt（`/usr/bin/sandbox-exec`、`network_policy: "none"`）執行；於 Linux（Docker/Podman）與 Windows（WSL2 Docker/Podman）要求顯式指定本機已預先拉取之 `@sha256:` 固定摘要映像（`plan.check_runtime.container_image` 或 `--check-image`，強制 `--pull=never`），未設定時 fail-closed 回傳 `check_isolation_unavailable`。Linux Docker 與實體 Windows 11 + WSL2 Docker 均已完成真實容器端對端驗證。
 - **macOS 未公證測試版**：早期測試版二進位檔未經 Apple Developer ID 簽章與公證；執行前請核對 `SHA256SUMS`，建議自原始碼本機建置或僅對已驗證目錄執行 `xattr -dr com.apple.quarantine <目錄>`，請勿關閉 SIP 或全域 Gatekeeper。
 

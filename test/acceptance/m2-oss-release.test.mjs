@@ -119,8 +119,8 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
     'linux-arm64',
     'windows-x64',
   ]);
-  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.5.0-darwin-arm64');
-  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.5.0-windows-x64.exe');
+  assert.equal(artifactName('darwin-arm64'), 'milestone-flow-0.6.0-darwin-arm64');
+  assert.equal(artifactName('windows-x64'), 'milestone-flow-0.6.0-windows-x64.exe');
   assert.deepEqual(runOssBuild(pkgRoot, 'relative/out', ['darwin-arm64']), { ok: false, reason: 'out_invalid' });
   assert.deepEqual(runOssBuild(pkgRoot, join(tmpdir(), 'mf-nonexistent-build-target-check'), ['bad-target']), {
     ok: false,
@@ -141,7 +141,9 @@ test('OSS-REL-03: build metadata, trilingual README integrity, CHANGELOG, and ze
     assert.ok(doc.includes('0.174.0-alpha.17'));
     assert.ok(doc.includes('1.4.10'));
     assert.ok(doc.includes('2.39.0'));
-    assert.ok(doc.includes('mf-opencode-matrix-2026-12-20-v1'));
+    assert.ok(doc.includes('mf-opencode-matrix-2026-12-26-v2'));
+    assert.ok(doc.includes('2.6.7'));
+    assert.ok(doc.includes('milestone-flow setup'));
     assert.ok(doc.includes('mf-grokbuild-matrix-2026-12-20-v1'));
     assert.ok(doc.includes('Apache-2.0') || doc.includes('Apache License, Version 2.0'));
   }
@@ -323,6 +325,7 @@ test('OSS-REL-07: exported package includes hardened 3-OS release workflow and L
 
     const exportedChangelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
     assert.ok(
+      exportedChangelog.includes('## [0.6.0]') &&
       exportedChangelog.includes('## [0.5.0]') &&
       exportedChangelog.includes('## [0.4.0]') &&
       exportedChangelog.includes('## [0.3.0]') &&
@@ -369,10 +372,15 @@ test('OSS-REL-08: npm package metadata, zero postinstall, ESM build:npm emit, an
     assert.equal(res.ok, true);
     assert.equal(res.files.includes('bin/milestone-flow.mjs'), true);
     assert.equal(res.files.includes('tsconfig.npm.json'), true);
+    assert.equal(res.files.includes('src/cli/setup.ts'), true);
+    assert.equal(res.files.includes('src/cli/host-detect.ts'), true);
+    assert.equal(res.files.includes('templates/mcp-configs/opencode-v2.json'), true);
+    const ocV2Tpl = JSON.parse(readFileSync(join(exportDir, 'templates', 'mcp-configs', 'opencode-v2.json'), 'utf8'));
+    assert.equal(ocV2Tpl.mcp.servers['milestone-flow'].type, 'local');
 
     const pkgJson = JSON.parse(readFileSync(join(exportDir, 'package.json'), 'utf8'));
     assert.equal(pkgJson.name, 'milestone-flow');
-    assert.equal(pkgJson.version, '0.5.0');
+    assert.equal(pkgJson.version, '0.6.0');
     assert.deepEqual(pkgJson.bin, { 'milestone-flow': 'bin/milestone-flow.mjs' });
     assert.ok(Array.isArray(pkgJson.files) && pkgJson.files.includes('bin/') && pkgJson.files.includes('dist/'));
     assert.equal(pkgJson.scripts.postinstall, undefined, 'npm package must have zero postinstall scripts');
@@ -385,15 +393,15 @@ test('OSS-REL-08: npm package metadata, zero postinstall, ESM build:npm emit, an
 
     // Release notes extractor pulls exact English section from CHANGELOG.md
     const changelog = readFileSync(join(exportDir, 'CHANGELOG.md'), 'utf8');
-    const notes050 = extractReleaseNotesFromChangelog(changelog, 'v0.5.0', 'YasinDan93/milestone-flow');
-    assert.equal(notes050.ok, true);
-    if (notes050.ok) {
-      assert.equal(notes050.version, '0.5.0');
-      assert.equal(notes050.previousVersion, '0.4.0');
-      assert.ok(notes050.body.includes('## Milestone Flow v0.5.0'));
-      assert.ok(notes050.body.includes('npm install -g milestone-flow'));
-      assert.ok(notes050.body.includes('milestone-flow-0.5.0-darwin-arm64'));
-      assert.ok(notes050.body.includes('compare/v0.4.0...v0.5.0'));
+    const notes060 = extractReleaseNotesFromChangelog(changelog, 'v0.6.0', 'YasinDan93/milestone-flow');
+    assert.equal(notes060.ok, true);
+    if (notes060.ok) {
+      assert.equal(notes060.version, '0.6.0');
+      assert.equal(notes060.previousVersion, '0.5.0');
+      assert.ok(notes060.body.includes('## Milestone Flow v0.6.0'));
+      assert.ok(notes060.body.includes('npm install -g milestone-flow'));
+      assert.ok(notes060.body.includes('milestone-flow-0.6.0-darwin-arm64'));
+      assert.ok(notes060.body.includes('compare/v0.5.0...v0.6.0'));
     }
     const missing = extractReleaseNotesFromChangelog(changelog, 'v9.9.9');
     assert.equal(missing.ok, false);
@@ -414,7 +422,7 @@ test('OSS-REL-08: npm package metadata, zero postinstall, ESM build:npm emit, an
           timeout: 10000,
         });
         assert.equal(runVer.status, 0, runVer.stderr);
-        assert.equal(runVer.stdout.trim().split('\n')[0], 'milestone-flow 0.5.0');
+        assert.equal(runVer.stdout.trim().split('\n')[0], 'milestone-flow 0.6.0');
       }
     }
   } finally {

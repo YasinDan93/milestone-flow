@@ -302,11 +302,13 @@ test('OPENCODE-DIALECT-01: OpenCode autonomous reviewer dialect, JSONL fail-clos
   assert.equal(cliFamilyForAdapterId('opencode-cli-reviewer'), 'opencode');
   assert.ok(createDefaultAdapterDirectory().getReviewer('opencode-cli-reviewer'));
 
-  // Version matrix
+  // Version matrix (>= 1.0.0 and < 3.0.0)
   assert.equal(assessOpenCodeAutonomousVersion('opencode 1.2.4').status, 'supported');
   assert.equal(assessOpenCodeAutonomousVersion('v1.0.0').status, 'supported');
+  assert.equal(assessOpenCodeAutonomousVersion('opencode v2.6.7').status, 'supported');
+  assert.equal(assessOpenCodeAutonomousVersion('2.0.0').status, 'supported');
   assert.equal(assessOpenCodeAutonomousVersion('0.9.9').status, 'unsupported');
-  assert.equal(assessOpenCodeAutonomousVersion('2.0.0').status, 'unsupported');
+  assert.equal(assessOpenCodeAutonomousVersion('3.0.0').status, 'unsupported');
 
   // Model discovery (`opencode models` provider/model format + P3-01 strict segment/drive/dot rejection)
   const discovered = parseOpenCodeModelsStdout(
@@ -497,6 +499,54 @@ test('OPENCODE-DIALECT-01: OpenCode autonomous reviewer dialect, JSONL fail-clos
     assert.deepEqual(cfgObj.permission, { '*': 'deny' });
     assert.deepEqual(cfgObj.mcp, {});
     assert.deepEqual(cfgObj.plugin, []);
+
+    // OpenCode 2.x (2.6.7) emits v2 policies + permissions + automations:false + OPENCODE_CONFIG_PROJECT_DISABLE=1
+    const envOutV2 = OPENCODE_REVIEWER_DIALECT.build_env({
+      base_env: { OPENCODE_CONFIG: '/evil/opencode.json', OPENCODE_TUI_CONFIG: '/evil/tui.json' },
+      scratch_dir: envScratch,
+      overlay_config_path: null,
+      observed_version_line: 'opencode v2.6.7',
+      help_output: 'Usage: opencode run --format json --model provider/model#variant --standalone --archived',
+    });
+    assert.equal(envOutV2.OPENCODE_CONFIG_PROJECT_DISABLE, '1');
+    assert.equal(envOutV2.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS, '1');
+    assert.equal(envOutV2.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, '1');
+    assert.equal(envOutV2.OPENCODE_DISABLE_MODELS_FETCH, '1');
+    assert.equal(envOutV2.OPENCODE_PURE, undefined);
+    assert.equal(envOutV2.OPENCODE_PERMISSION, undefined);
+    const cfgV2 = JSON.parse(envOutV2.OPENCODE_CONFIG_CONTENT ?? '{}');
+    assert.equal(cfgV2.automations, false);
+    assert.equal(cfgV2.snapshots, false);
+    assert.equal(cfgV2.update, 'disable');
+    assert.deepEqual(cfgV2.permissions, [{ action: '*', resource: '*', effect: 'deny' }]);
+    assert.ok(Array.isArray(cfgV2.policies) && cfgV2.policies.some((p) => p.action === 'tool.use' && p.effect === 'deny'));
+    assert.ok(cfgV2.policies.some((p) => p.action === 'plugin.use' && p.effect === 'deny'));
+    assert.deepEqual(cfgV2.mcp, { servers: {} });
+
+    const argvV2 = OPENCODE_REVIEWER_DIALECT.build_argv(
+      {
+        review_id: 'r',
+        project_id: 'p',
+        run_id: 'run',
+        scope_kind: 'card',
+        workspace_dir: envScratch,
+        prompt: 'check',
+        changed_files: [],
+        model: 'anthropic/claude-sonnet-4-6',
+        reasoning_effort: 'high',
+        timeout_seconds: 10,
+      },
+      {
+        safe_workspace: envScratch,
+        session_id: 'sid',
+        help_output: 'Usage: opencode run --format json --model provider/model#variant --standalone --archived',
+        prompt_file_path: null,
+        default_model: 'anthropic/claude-sonnet-4-6',
+      },
+    );
+    assert.ok(argvV2.includes('--standalone'));
+    assert.ok(argvV2.includes('--archived'));
+    assert.ok(argvV2.includes('anthropic/claude-sonnet-4-6#high'));
   } finally {
     rmSync(envScratch, { recursive: true, force: true });
   }
@@ -648,6 +698,79 @@ process.exit(1);
       });
       assert.equal(splicedVerdict.outcome, 'unavailable', JSON.stringify(splicedVerdict));
       assert.ok(splicedVerdict.summary.includes('sessionID'), splicedVerdict.summary);
+
+      // OpenCode 2.6.7 end-to-end mock reviewer + models --standalone discovery
+      const mockBinV2 = join(tmp, 'opencode-v2');
+      writeFileSync(
+        mockBinV2,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('opencode v2.6.7'); process.exit(0); }
+if (args[0] === 'run' && args.includes('--help')) {
+  console.log('Usage: opencode run --format json --model provider/model#variant --standalone --archived');
+  process.exit(0);
+}
+if (args[0] === 'models') {
+  if (!args.includes('--standalone') || process.env.OPENCODE_CONFIG_PROJECT_DISABLE !== '1') process.exit(4);
+  console.log('anthropic/claude-sonnet-4-6\\nopenai/gpt-5');
+  process.exit(0);
+}
+if (args[0] === 'run') {
+  const cfg = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}');
+  if (
+    !args.includes('--standalone') ||
+    !args.includes('--archived') ||
+    !args.includes('anthropic/claude-sonnet-4-6#medium') ||
+    process.env.OPENCODE_CONFIG_PROJECT_DISABLE !== '1' ||
+    cfg.automations !== false ||
+    !Array.isArray(cfg.policies) ||
+    !cfg.policies.some((p) => p.action === 'tool.use' && p.effect === 'deny')
+  ) {
+    process.exit(5);
+  }
+  console.log(JSON.stringify({ type: 'step_start', sessionID: 'ses_v2', part: { type: 'step-start', messageID: 'msg_v2' } }));
+  console.log(JSON.stringify({ type: 'text', sessionID: 'ses_v2', part: { type: 'text', messageID: 'msg_v2', text: JSON.stringify({ outcome: 'pass', fault_classification: 'none', summary: 'Mock OpenCode 2.6.7 review passed.', findings: [] }) } }));
+  console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_v2', part: { type: 'step-finish', messageID: 'msg_v2', reason: 'stop', tokens: { input: 40, output: 15, reasoning: 0, cache: { read: 0, write: 0 } } } }));
+  process.exit(0);
+}
+process.exit(1);
+`,
+        { mode: 0o755 },
+      );
+      chmodSync(mockBinV2, 0o755);
+
+      const adapterV2 = createCliReviewerAdapter({
+        adapter_id: 'opencode-cli-reviewer',
+        preset: 'opencode',
+        executable: mockBinV2,
+        allowed_workspaces_root: tmp,
+      });
+      const probeV2 = await adapterV2.inspectEnvironment(undefined, { workspace_dir: ws });
+      assert.equal(probeV2.available, true, JSON.stringify(probeV2));
+      assert.equal(probeV2.observed_version, 'opencode v2.6.7');
+
+      const verdictV2 = await adapterV2.review({
+        review_id: 'rev-oc-v2',
+        project_id: 'proj-oc-1',
+        run_id: 'run-oc-1',
+        scope_kind: 'card',
+        workspace_dir: ws,
+        prompt: 'Review app.ts cleanly.',
+        changed_files: ['app.ts'],
+        model: 'anthropic/claude-sonnet-4-6',
+        reasoning_effort: 'medium',
+        timeout_seconds: 15,
+      });
+      assert.equal(verdictV2.outcome, 'pass', JSON.stringify(verdictV2));
+      assert.equal(verdictV2.native_session_id, 'ses_v2');
+
+      const catalogV2 = await discoverCliFamilyCatalog({
+        family: 'opencode',
+        executablePath: mockBinV2,
+        observedVersion: 'opencode v2.6.7',
+      });
+      assert.ok(catalogV2 && catalogV2.models.length === 2, JSON.stringify(catalogV2));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

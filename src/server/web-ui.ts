@@ -5223,14 +5223,26 @@ const WEB_UI_JS = `
   applyUiTheme(state.uiTheme, false);
 
   // Auto-exchange one-time #pair=<code> URL fragment (never logged by HTTP server) and immediately strip fragment!
-  const hashMatch = /^#pair=([^&]+)$/.exec(window.location.hash || '');
-  if (hashMatch) {
-    const code = decodeURIComponent(hashMatch[1]);
-    try { window.history.replaceState(null, '', window.location.pathname); } catch (_) {}
+  function consumeHashPairingIfPresent() {
+    const hashMatch = /^#pair=([^&]+)/.exec(window.location.hash || '');
+    if (!hashMatch) return false;
+    let code = '';
+    try { code = decodeURIComponent(hashMatch[1]).trim(); } catch (_) { return false; }
+    if (!code) return false;
+    try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
     pairWithCode(code);
-  } else {
+    return true;
+  }
+
+  if (!consumeHashPairingIfPresent()) {
     render();
     void tryResumeSession();
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', () => {
+      consumeHashPairingIfPresent();
+    });
   }
 
   // Silently refresh ephemeral CSRF / origin key when tab regains focus after a service restart (zero DOM re-render).
@@ -5272,21 +5284,31 @@ function applySecurityHeaders(reply: HttpReply, csp: string): void {
   reply.header('cross-origin-resource-policy', 'same-origin');
 }
 
-function rejectCrossSiteWebUiFetch(request: HttpRequest, allowedOrigin?: string): void {
+function rejectCrossSiteWebUiFetch(
+  request: HttpRequest,
+  allowedOrigin?: string,
+  allowTopLevelDocumentNavigate = false,
+): void {
   const secFetchSite = request.headers['sec-fetch-site'];
-  if (secFetchSite === 'cross-site') {
+  const isTopLevelDocNavigate =
+    allowTopLevelDocumentNavigate &&
+    request.method.toUpperCase() === 'GET' &&
+    request.headers['sec-fetch-mode'] === 'navigate' &&
+    request.headers['sec-fetch-dest'] === 'document';
+  if (secFetchSite === 'cross-site' && !isTopLevelDocNavigate) {
     throw new ProtocolError('FORBIDDEN', 'Cross-site requests to the local Web UI are denied.');
   }
   const origin = request.headers.origin;
   const host = request.headers.host;
+  const isOpaqueFileOriginNav = isTopLevelDocNavigate && origin === 'null';
   if (allowedOrigin) {
-    if (origin !== undefined && origin !== allowedOrigin) {
+    if (origin !== undefined && origin !== allowedOrigin && !isOpaqueFileOriginNav) {
       throw new ProtocolError('FORBIDDEN', 'Cross-origin request to the local Web UI are denied.');
     }
-    if (host && `http://${host}` !== allowedOrigin) {
+    if (host && `http://${host.toLowerCase()}` !== allowedOrigin.toLowerCase()) {
       throw new ProtocolError('FORBIDDEN', 'Unexpected Host header for local Web UI.');
     }
-  } else if (origin !== undefined && host && origin !== `http://${host}`) {
+  } else if (origin !== undefined && host && origin.toLowerCase() !== `http://${host.toLowerCase()}` && !isOpaqueFileOriginNav) {
     throw new ProtocolError('FORBIDDEN', 'Cross-origin request to the local Web UI is denied.');
   }
 }
@@ -5318,7 +5340,10 @@ export function mountBuiltInWebUi(
   // Public credential-free HTML shell — NEVER embeds bearer_token or csrf_token!
   // Embeds ONLY static public bilingual UI labels so first render works immediately in both en and zh-CN!
   app.get('/', async (request, reply) => {
-    rejectCrossSiteWebUiFetch(request, hub.allowed_origin);
+    // Allow top-level browser document navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`)
+    // so Windows/Linux `file://` redirect trampolines can land on `/#pair=<code>` without hitting HTTP 403,
+    // while keeping cross-site fetch/XHR/iframe/asset/API requests strictly forbidden.
+    rejectCrossSiteWebUiFetch(request, hub.allowed_origin, true);
     applySecurityHeaders(reply, csp);
     const query = request.query as { lang?: string; ui_locale?: string } | undefined;
     const rawLang = query?.lang ?? query?.ui_locale;

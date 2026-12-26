@@ -813,19 +813,27 @@ export async function discoverCliFamilyCatalog(input: {
         stripEnvKeys: ['OPENCODE_CONFIG', 'OPENCODE_TUI_CONFIG'],
         extraEnv: {
           OPENCODE_PURE: '1',
+          OPENCODE_CONFIG_PROJECT_DISABLE: '1',
           OPENCODE_DISABLE_PROJECT_CONFIG: '1',
           OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
           OPENCODE_DISABLE_CLAUDE_CODE: '1',
+          OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: '1',
+          OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1',
           OPENCODE_DISABLE_AUTOUPDATE: '1',
           OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
+          OPENCODE_DISABLE_MODELS_FETCH: '1',
           OPENCODE_CONFIG_DIR: ocConfigDir,
           XDG_CONFIG_HOME: xdgConfigDir,
         },
       };
-      const [helpRes, modelsRes] = await Promise.all([
-        runBoundedCliCommand(executablePath, ['run', '--help'], 4000, ocRunOpts),
-        runBoundedCliCommand(executablePath, ['models'], 6000, ocRunOpts),
-      ]);
+      const helpRes = await runBoundedCliCommand(executablePath, ['run', '--help'], 4000, ocRunOpts);
+      const useStandalone = `${helpRes.stdout}\n${helpRes.stderr}`.includes('--standalone');
+      const modelsRes = await runBoundedCliCommand(
+        executablePath,
+        useStandalone ? ['models', '--standalone'] : ['models'],
+        6000,
+        ocRunOpts,
+      );
       const helpEfforts = parseEffortLevelsFromHelpText(`${helpRes.stdout}\n${helpRes.stderr}`);
       const efforts: ReasoningEffort[] = helpEfforts.length > 0 ? helpEfforts : ['low', 'medium', 'high'];
       const models = parseOpenCodeModelsStdout(modelsRes.stdout, efforts);

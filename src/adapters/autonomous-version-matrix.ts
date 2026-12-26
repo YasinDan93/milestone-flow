@@ -62,10 +62,11 @@ export const GROK_AUTONOMOUS_VERIFIED_VERSIONS: readonly string[] = Object.freez
   '1.0.67',
 ]);
 
-export const OPENCODE_AUTONOMOUS_VERSION_MATRIX_REVISION = 'mf-opencode-autonomous-matrix-2026-12-20-v1';
-export const OPENCODE_AUTONOMOUS_COMPATIBLE_RANGE = '>= 1.0.0 and < 2.0.0';
+export const OPENCODE_AUTONOMOUS_VERSION_MATRIX_REVISION = 'mf-opencode-autonomous-matrix-2026-12-26-v2';
+export const OPENCODE_AUTONOMOUS_COMPATIBLE_RANGE = '>= 1.0.0 and < 3.0.0';
 export const OPENCODE_AUTONOMOUS_VERIFIED_VERSIONS: readonly string[] = Object.freeze([
   '1.0.0',
+  '2.6.7',
 ]);
 
 function parseStrictUint(part: string): number | null {
@@ -371,10 +372,10 @@ export function assessGrokAutonomousVersion(raw: unknown): AutonomousVersionAsse
   };
 }
 
-/** Assess whether an OpenCode CLI version is inside the autonomous compatible range (`>= 1.0.0 and < 2.0.0`). */
+/** Assess whether an OpenCode CLI version is inside the autonomous compatible range (`>= 1.0.0 and < 3.0.0`). */
 export function assessOpenCodeAutonomousVersion(raw: unknown): AutonomousVersionAssessment {
   const parsed = parseOpenCodeAutonomousVersion(raw);
-  const supported = Boolean(parsed && parsed.major === 1);
+  const supported = Boolean(parsed && (parsed.major === 1 || parsed.major === 2));
   return {
     adapter: 'opencode',
     matrixRevision: OPENCODE_AUTONOMOUS_VERSION_MATRIX_REVISION,

@@ -13,16 +13,38 @@ It provides the deterministic state machine and verification layer underneath yo
 
 ---
 
+## Quick Start (3 Steps)
+
+Requires **Node.js ≥ 22.18** (Node 24 LTS recommended) or **Bun ≥ 1.3.14** — zero native addons, zero `postinstall` scripts:
+
+```sh
+# 1. Install globally from npm
+npm install -g milestone-flow
+
+# 2. Inside your repository, preview then apply auto-detected MCP + host hook setup
+cd /abs/path/to/repo
+milestone-flow setup
+milestone-flow setup --apply
+
+# 3. Register the printed MCP command in your host (for OpenCode 2.x, run the printed `opencode mcp add ...` command inside your repository directory; when installed via macOS Desktop only, `setup` prints the bundled `opencode-cli` path),
+#    then launch the local Web UI console:
+milestone-flow serve --workspace /abs/path/to/repo --open
+```
+
+`milestone-flow setup` auto-detects installed hosts (including macOS `OpenCode.app`'s bundled `opencode-cli`), reuses any existing workspace principal (defaulting to `owner:local` only on blank workspaces), runs a zero-write dry-run preview by default, and delegates `--apply` strictly to `install` without mutating your host's `opencode.json` or `AGENTS.md`. If you upgrade OpenCode from `1.x` to `2.x`, re-run `milestone-flow setup --host opencode --apply` to upgrade the workspace plugin to the v2 API (in OpenCode 2.x, timed-out foreground commands that transition to background `shellID` fail closed as `background_command`). Note: `milestone-flow serve` runs autonomous delivery through the standalone Web UI console; thin host hooks (`context` injection and command observation recording) activate on workspaces with a `project_meta`-backed store (for example, manual-mode `milestone-flow init --apply`), and `setup` reports `standalone_console_hooks_require_project_meta` in `notes` on standalone-console workspaces.
+
+---
+
 ## Supported Hosts & Version Matrix
 
-Hooks use **bounded version range matching** (with tested versions listed separately below). If the declared host version falls outside the accepted range, hooks fail closed and stay silent (`exit 0`, empty `stderr`). **Note**: hooks trust the `--host-version` declared at install time and do not probe the live host binary version on every invocation.
+Hooks use **bounded version range matching** (with tested versions listed separately below). If the declared host version falls outside the accepted range, hooks fail closed and stay silent (`exit 0`, empty `stderr`). **Note**: hooks trust the `--host-version` declared at install time (auto-detected by `milestone-flow setup`) and do not probe the live host binary version on every invocation.
 
 | Host | Matrix Revision | Accepted Range | Tested Versions |
 | --- | --- | --- | --- |
 | Claude Code | `mf-claude-code-matrix-2026-12-10-v2` | `>= 2.1.340` and `< 3.0.0` | `2.1.340` |
 | Codex CLI | `mf-codex-cli-matrix-2026-12-10-v2` | `>= 0.174.0-alpha.17` and `< 0.175.0` (`-alpha.N` suffix only) | `0.174.0-alpha.17` |
 | Antigravity / AGY | `mf-agy-matrix-2026-12-10-v2` | `>= 1.4.10` and `< 2.0.0`, or `>= 2.39.0` and `< 3.0.0` | `1.4.10`, `2.39.0` |
-| OpenCode | `mf-opencode-matrix-2026-12-20-v1` | `>= 1.0.0` and `< 2.0.0` (macOS / Linux / Windows) | `1.0.0` |
+| OpenCode | `mf-opencode-matrix-2026-12-26-v2` | `>= 1.0.0` and `< 3.0.0` (macOS / Linux / Windows) | `1.0.0`, `2.6.7` |
 | Cursor / Grok Build | `mf-grokbuild-matrix-2026-12-20-v1` | `>= 1.0.0` and `< 2.0.0` (macOS / Linux / Windows) | `1.0.67` |
 
 Run `milestone-flow --version` to print the built-in version matrix.
@@ -75,8 +97,8 @@ milestone-flow install --host codex --workspace /abs/path/to/repo --principal ow
 # Antigravity / AGY (macOS/Linux; writes independent "milestone-flow" group in <workspace>/.agents/hooks.json)
 milestone-flow install --host agy --workspace /abs/path/to/repo --principal owner:local --host-version 1.4.10 --apply
 
-# OpenCode (macOS/Linux/Windows; writes async zero-dependency ESM plugin at <workspace>/.opencode/plugins/milestone-flow.js)
-milestone-flow install --host opencode --workspace /abs/path/to/repo --principal owner:local --host-version 1.0.0 --apply
+# OpenCode (macOS/Linux/Windows; writes async zero-dependency ESM plugin at <workspace>/.opencode/plugins/milestone-flow.js; emits v2 plugin API for 2.x and v1 API for 1.x)
+milestone-flow install --host opencode --workspace /abs/path/to/repo --principal owner:local --host-version 2.6.7 --apply
 
 # Cursor / Grok Build (macOS/Linux/Windows; writes <workspace>/.grok/hooks/milestone-flow.json for shell observation; alias `--host cursor`; add `--legacy-cursor` for <workspace>/.cursor/hooks.json)
 milestone-flow install --host grokbuild --workspace /abs/path/to/repo --principal owner:local --host-version 1.0.67 --apply
@@ -96,7 +118,7 @@ What `--apply` does safely:
 
 ### 3. Register Local `stdio` MCP (6 Core Tools)
 
-Register the printed `mcpServerCommand` in your IDE/CLI using the templates under [templates/mcp-configs/](templates/mcp-configs/) (`.vscode/mcp.json`, `opencode.json`, or `mcpServers`) and copy [templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md) into your project's agent rule file. For greenfield or complex deliveries, optionally attach the 5-stage progressive [templates/DESIGN-ARCHITECT-SKILL.md](templates/DESIGN-ARCHITECT-SKILL.md) (curated 3-option architecture/UI/stack design with pros/cons and optional vendor-agnostic Memory-MCP preference lookup) so your coding agent produces a validated `plan.json` before asking you to approve it:
+Register the printed `mcpServerCommand` in your IDE/CLI using the templates under [templates/mcp-configs/](templates/mcp-configs/) (`.vscode/mcp.json`, `opencode-v2.json` for OpenCode 2.x / `opencode.json` for OpenCode 1.x, or `mcpServers`; OpenCode 2.x users can also run the printed `opencode mcp add` command directly) and copy [templates/UNIVERSAL-AGENT-RULE.md](templates/UNIVERSAL-AGENT-RULE.md) into your project's agent rule file. For greenfield or complex deliveries, optionally attach the 5-stage progressive [templates/DESIGN-ARCHITECT-SKILL.md](templates/DESIGN-ARCHITECT-SKILL.md) (curated 3-option architecture/UI/stack design with pros/cons and optional vendor-agnostic Memory-MCP preference lookup) so your coding agent produces a validated `plan.json` before asking you to approve it:
 
 | Tool | Purpose | Mutating? | Model Calls |
 | --- | --- | --- | --- |
@@ -209,7 +231,7 @@ milestone-flow uninstall --host claude-code --workspace /abs/path/to/repo --appl
 - **Windows hooks unsupported & WSL2 Docker prerequisite**: Hook installation exits with `hooks_unsupported_on_windows`; use `milestone-flow install --host mcp` and `milestone-flow doctor --host mcp --workspace <dir>` on Windows. Containerized manual review on Windows runs through the WSL2 Docker/Podman bridge (`--wsl-distro` optional) and requires your default WSL2 user to have access to the container daemon socket (for example, via the `docker` group); end-to-end Windows 11 + WSL2 Docker execution (both Node.js and compiled `windows-x64.exe`, recording `isolation_mode: "wsl2_docker"`) is live-verified.
 - **AGY workspace `hooks.json` location**: AGY reads `<workspace>/.agents/hooks.json` inside the workspace directory, where an unsandboxed model could theoretically edit it.
 - **Unsandboxed hosts**: Without container/sandbox isolation, a coding agent with shell access could still modify workspace files directly (which `mf_get_presentation` detects via anti-TOCTOU digest checks).
-- **Public package & single-file binary scope**: Both this public repository (including the npm package) and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`, `serve`, `open`, `status`, `stop`, `restart`, `upgrade`, `install-launcher`), standalone local multi-project Web UI console, three-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, cross-OS multi-CLI reviewer dialects, progressive Design Architect templates, and container isolation primitives.
+- **Public package & single-file binary scope**: Both this public repository (including the npm package) and the compiled `milestone-flow` single-file binary cover the unified CLI (`version`, `setup`, `hook`, `install`, `uninstall`, `doctor`, `trim`, `mcp`, `plan validate`, `init`, `approve`, `review`, `accept`, `revoke`, `serve`, `open`, `status`, `stop`, `restart`, `upgrade`, `install-launcher`), standalone local multi-project Web UI console, five-host thin hooks, manual-mode human review/acceptance, local `stdio` MCP server, cross-OS multi-CLI reviewer dialects, progressive Design Architect templates, and container isolation primitives.
 - **Manual-mode check isolation platform coverage**: On macOS, `milestone-flow review --pass --apply` defaults to Seatbelt (`/usr/bin/sandbox-exec`, `network_policy: "none"`). On Linux (Docker/Podman) and Windows (WSL2 Docker/Podman), container check isolation requires an explicitly pinned `@sha256:` image (`plan.check_runtime.container_image` or `--check-image`, pre-pulled locally because `--pull=never` is enforced) and fails closed with `check_isolation_unavailable` when unconfigured. Both Linux Docker and physical Windows 11 + WSL2 Docker manual review flows are live-verified end-to-end.
 - **macOS unsigned beta builds**: Early beta binaries are not Apple Developer ID signed or notarized. Verify `SHA256SUMS` before running; build locally from source (`bun src/release/build.ts --out <dir> --targets host`) or clear quarantine only on the verified directory (`xattr -dr com.apple.quarantine <dir>`). Never disable SIP or global Gatekeeper.
 

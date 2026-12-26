@@ -39,6 +39,7 @@ import {
 } from "../host/opencode/version-matrix.ts";
 import { runMilestoneFlowMcpBin } from "../mcp/bin.ts";
 import { runDoctorCommand, type DoctorHost } from "./doctor.ts";
+import type { HostProbeFn } from "./host-detect.ts";
 import { runInstallCommand, runInstallMcpCommand, runUninstallCommand } from "./install.ts";
 import { normalizeSupportedHost, type SupportedHost } from "./paths.ts";
 import { runPlanValidateCommand } from "./plan-validate.ts";
@@ -51,6 +52,7 @@ import {
   runStopCliCommand,
   runUpgradeCliCommand,
 } from "./serve.ts";
+import { runSetupCommand } from "./setup.ts";
 import {
   DEFAULT_AGY_STATE_MAX_AGE_DAYS,
   DEFAULT_AUDIT_MAX_BYTES,
@@ -67,9 +69,11 @@ export interface MilestoneFlowCliInput {
   readonly argv: readonly string[];
   readonly stdinText?: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly cwd?: string;
   readonly forbiddenRoots?: readonly string[];
   readonly now?: () => number;
   readonly platform?: string;
+  readonly probeHost?: HostProbeFn;
 }
 
 export type MilestoneFlowCliResult = CliCommandOutput;
@@ -77,6 +81,7 @@ export type MilestoneFlowCliResult = CliCommandOutput;
 const USAGE_TEXT = [
   "usage: milestone-flow <command> [options]",
   "  version | --version",
+  "  setup [--workspace <W>] [--principal <P>] [--host <H1,H2|all>] [--host-version <V>] [--agy-data-dir <D>] [--legacy-cursor] [--bin <B>] [--apply]",
   "  hook <claude-code|codex|agy|opencode|grokbuild|cursor> [hook-args...]",
   "  install --host <H> --workspace <W> --principal <P> --host-version <V> [--agy-data-dir <D>] [--legacy-cursor] [--bin <B>] [--apply]",
   "  install --host mcp --workspace <W> --principal <P> [--bin <B>] [--apply]",
@@ -216,6 +221,38 @@ export function runMilestoneFlowCli(
       return usageError();
     }
     return dispatchHook(normalized, rest.slice(1), input);
+  }
+
+  if (cmd === "setup") {
+    const parsed = parseFlags(
+      rest,
+      new Set(["--workspace", "--principal", "--host", "--host-version", "--agy-data-dir", "--bin"]),
+      new Set(["--apply", "--legacy-cursor"]),
+    );
+    if (parsed === null) return usageError();
+    const rawWorkspace = parsed.values.get("--workspace");
+    const rawPrincipal = parsed.values.get("--principal");
+    const rawHost = parsed.values.get("--host");
+    const rawHostVersion = parsed.values.get("--host-version");
+    const rawAgyDataDir = parsed.values.get("--agy-data-dir");
+    const rawBin = parsed.values.get("--bin");
+    const legacyCursor = parsed.bools.has("--legacy-cursor");
+    return runSetupCommand({
+      ...(rawWorkspace !== undefined ? { workspace: rawWorkspace } : {}),
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      ...(rawPrincipal !== undefined ? { principal: rawPrincipal } : {}),
+      ...(rawHost !== undefined ? { hosts: rawHost } : {}),
+      ...(rawHostVersion !== undefined ? { hostVersion: rawHostVersion } : {}),
+      ...(rawAgyDataDir !== undefined ? { agyDataDir: rawAgyDataDir } : {}),
+      ...(legacyCursor ? { legacyCursor: true } : {}),
+      ...(rawBin !== undefined ? { bin: rawBin } : {}),
+      apply: parsed.bools.has("--apply"),
+      env: input.env,
+      ...(input.forbiddenRoots !== undefined ? { forbiddenRoots: input.forbiddenRoots } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.platform !== undefined ? { platform: input.platform } : {}),
+      ...(input.probeHost !== undefined ? { probeHost: input.probeHost } : {}),
+    });
   }
 
   if (cmd === "install") {

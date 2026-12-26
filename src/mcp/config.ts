@@ -275,7 +275,7 @@ export function validateMilestoneFlowMcpConfigObject(
 export type ReadBoundedRegularConfigResult =
   | { readonly status: "missing" }
   | { readonly status: "too_large" }
-  | { readonly status: "not_regular" }
+  | { readonly status: "not_regular"; readonly unreadable?: boolean }
   | { readonly status: "ok"; readonly content: string };
 
 /** Non-blocking, symlink-refusing, fd-bound, size-bounded regular file reader.
@@ -327,6 +327,16 @@ export function readBoundedRegularConfigFile(
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT") {
       return { status: "missing" };
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      try {
+        const pre = lstatSync(filePath);
+        if (!pre.isSymbolicLink() && pre.isFile()) {
+          return { status: "not_regular", unreadable: true };
+        }
+      } catch {
+        // Fall through to generic not_regular.
+      }
     }
     return { status: "not_regular" };
   } finally {

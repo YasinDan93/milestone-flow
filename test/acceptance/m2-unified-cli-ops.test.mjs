@@ -23,8 +23,10 @@ import {
   ensureAutonomousDeliverySchema,
 } from '../../src/application/autonomous-runner-plan.ts';
 import { setWorkspaceHostGrant } from '../../src/host/shared/workspace-runtime.ts';
+import { detectInstalledHost, resolveTrustedHostExecutablePath } from '../../src/cli/host-detect.ts';
 import { runMilestoneFlowCli } from '../../src/cli/main.ts';
 import { createMilestoneFlowStdioMcpServer } from '../../src/mcp/stdio-server.ts';
+import { createStandaloneConsoleServer } from '../../src/server/standalone-console.ts';
 import { foundationMigration, initializeDatabase } from '../../src/storage/project-store.ts';
 import { openCompatSqlite } from '../../src/storage/sqlite-compat.ts';
 
@@ -81,11 +83,11 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     assert.equal(v1.stderr, '');
     assert.equal(v1.stdout, v2.stdout);
     const lines = v1.stdout.trim().split('\n');
-    assert.equal(lines[0], 'milestone-flow 0.5.0');
+    assert.equal(lines[0], 'milestone-flow 0.6.0');
     assert.ok(lines[1].startsWith('claude-code mf-claude-code-matrix-2026-12-10-v2: 2.1.340'));
     assert.ok(lines[2].startsWith('codex mf-codex-cli-matrix-2026-12-10-v2: 0.174.0-alpha.17'));
     assert.ok(lines[3].startsWith('agy mf-agy-matrix-2026-12-10-v2: 1.4.10, 2.39.0'));
-    assert.ok(lines[4].startsWith('opencode mf-opencode-matrix-2026-12-20-v1: 1.0.0'));
+    assert.ok(lines[4].startsWith('opencode mf-opencode-matrix-2026-12-26-v2: 1.0.0, 2.6.7'));
     assert.ok(lines[5].startsWith('grokbuild mf-grokbuild-matrix-2026-12-20-v1: 1.0.67'));
 
     for (const badArgv of [
@@ -1553,6 +1555,1347 @@ setInterval(() => {}, 1000);
     assert.equal(symRefused.exitCode, 2);
     assert.equal(JSON.parse(symRefused.stdout).error, 'host_config_not_regular');
   } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-11: OpenCode 2.x (2.6.7) v2 plugin API, opencodeV2 MCP config, opencodeMcpAddCommand, v1->v2 upgrade, and live setup(ctx) hook execution', async () => {
+  const sb = setupCliSandbox();
+  try {
+    const cliMainTsPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'cli', 'main.ts');
+    const liveRunnerMjs = join(sb.mfHome, 'bin', 'live-cli-runner-v2.mjs');
+    writeFileSync(
+      liveRunnerMjs,
+      [
+        'import { readFileSync } from "node:fs";',
+        `import { runMilestoneFlowCli } from ${JSON.stringify(pathToFileURL(cliMainTsPath).href)};`,
+        'const stdinText = readFileSync(0, "utf8");',
+        `const res = runMilestoneFlowCli({ argv: process.argv.slice(2), stdinText, env: process.env, forbiddenRoots: [${JSON.stringify(sb.forbiddenRoot)}] });`,
+        'if (res.stdout) process.stdout.write(res.stdout);',
+        'if (res.stderr) process.stderr.write(res.stderr);',
+        'process.exit(res.exitCode);',
+      ].join('\n') + '\n',
+      { mode: 0o700 },
+    );
+    const liveBin = join(sb.mfHome, 'bin', process.platform === 'win32' ? 'milestone-flow-v2.cmd' : 'milestone-flow-v2');
+    if (process.platform !== 'win32') {
+      writeFileSync(liveBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(liveRunnerMjs)} "$@"\n`, { mode: 0o755 });
+      chmodSync(liveBin, 0o755);
+    } else {
+      writeFileSync(liveBin, '@echo off\r\nexit /b 0\r\n');
+    }
+
+    // 1. install --host mcp outputs BOTH legacy opencode and new opencodeV2 + opencodeMcpAddCommand
+    const mcpRes = runMilestoneFlowCli({
+      argv: ['install', '--host', 'mcp', '--workspace', sb.workspace, '--principal', 'owner:local', '--bin', liveBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(mcpRes.exitCode, 0, mcpRes.stderr);
+    const mcpBody = JSON.parse(mcpRes.stdout);
+    assert.ok(mcpBody.clientConfigs.opencode.mcp['milestone-flow'].command[0] === liveBin, 'v1 opencode clientConfig preserved');
+    assert.equal(mcpBody.clientConfigs.opencodeV2.mcp.servers['milestone-flow'].type, 'local');
+    assert.deepEqual(mcpBody.clientConfigs.opencodeV2.mcp.servers['milestone-flow'].command, mcpBody.mcpServerCommand);
+    assert.equal(mcpBody.clientConfigs.opencodeV2.mcp.servers['milestone-flow'].environment.MILESTONE_FLOW_HOME, sb.mfHome);
+    assert.equal(mcpBody.opencodeMcpAddCommand[0], 'opencode');
+    assert.equal(mcpBody.opencodeMcpAddCommand[1], 'mcp');
+    assert.equal(mcpBody.opencodeMcpAddCommand[2], 'add');
+    assert.ok(mcpBody.opencodeMcpAddCommand.includes('--env'));
+    assert.ok(mcpBody.opencodeMcpAddCommand.includes('milestone-flow'));
+    assert.ok(mcpBody.opencodeMcpAddCommand.includes('--'));
+
+    // 2. Install OpenCode 1.0.0 first, then upgrade in-place to OpenCode 2.6.7 (backs up v1, writes v2 object export)
+    const ocV1 = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '1.0.0', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocV1.exitCode, 0, ocV1.stderr);
+    const ocV1Path = JSON.parse(ocV1.stdout).hostConfigPath;
+    assert.ok(readFileSync(ocV1Path, 'utf8').includes('export default async function milestoneFlowPlugin'));
+    const ocV1Doc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocV1Doc.exitCode, 0, ocV1Doc.stdout);
+    const v1Entry = JSON.parse(ocV1Doc.stdout).entries[0];
+    assert.equal(v1Entry.registered, true);
+    assert.ok(
+      typeof v1Entry.hint === 'string' && v1Entry.hint.includes('setup --host opencode --apply'),
+      'v1 OpenCode doctor entry should carry 1.x -> 2.x upgrade hint',
+    );
+
+    const ocV2 = runMilestoneFlowCli({
+      argv: ['install', '--host', 'opencode', '--workspace', sb.workspace, '--principal', 'owner:local', '--host-version', '2.6.7', '--bin', liveBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocV2.exitCode, 0, ocV2.stderr);
+    const ocV2Body = JSON.parse(ocV2.stdout);
+    assert.equal(ocV2Body.hostConfigChange, 'updated');
+    assert.equal(ocV2Body.hostConfigPath, ocV1Path);
+    assert.ok(ocV2Body.backupPath && existsSync(ocV2Body.backupPath));
+    const v2Src = readFileSync(ocV2Body.hostConfigPath, 'utf8');
+    assert.ok(v2Src.includes('id: "milestone-flow"'));
+    assert.ok(v2Src.includes('async setup(ctx)'));
+    assert.ok(v2Src.includes('ctx.session.hook("context"'));
+    assert.ok(v2Src.includes('ctx.tool.hook("execute.after"'));
+
+    // doctor validates OpenCode 2.6.7 registration
+    const ocDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocDoc.exitCode, 0, ocDoc.stdout);
+    const entry = JSON.parse(ocDoc.stdout).entries[0];
+    assert.equal(entry.hostVersion, '2.6.7');
+    assert.equal(entry.versionSupported, true);
+    assert.equal(entry.registered, true);
+    assert.equal(entry.binary, 'ok');
+    assert.equal(entry.hint, undefined);
+
+    // R2 P3-1: doctor on v1 install surfaces OpenCode 1.x -> 2.x upgrade hint;
+    // plugin API mismatch (v1 plugin file under 2.6.7 config) fails doctor with registered: false + upgrade hint
+    const v1PluginBackup = readFileSync(ocV2Body.backupPath, 'utf8');
+    writeFileSync(ocV2Body.hostConfigPath, v1PluginBackup);
+    const mismatchDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(mismatchDoc.exitCode, 1, mismatchDoc.stdout);
+    const mismatchBody = JSON.parse(mismatchDoc.stdout);
+    assert.equal(mismatchBody.ok, false);
+    assert.equal(mismatchBody.entries[0].registered, false);
+    assert.ok(
+      typeof mismatchBody.entries[0].hint === 'string' &&
+        mismatchBody.entries[0].hint.includes('setup --host opencode --apply'),
+    );
+
+    // R3 P3-01: doctor rejects v2 plugin missing `export default` even if marker + binary + `async setup(ctx)` remain
+    writeFileSync(ocV2Body.hostConfigPath, v2Src.replace('export default {', 'const brokenPlugin = {'));
+    const brokenExportDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(brokenExportDoc.exitCode, 1, brokenExportDoc.stdout);
+    assert.equal(JSON.parse(brokenExportDoc.stdout).entries[0].registered, false);
+
+    // R4 P3-02: doctor rejects plugin whose default export only appears inside JS comments
+    writeFileSync(
+      ocV2Body.hostConfigPath,
+      v2Src.replace(
+        'export default {',
+        '/* export default { id: "milestone-flow", async setup(ctx) { ctx.session.hook("context"); ctx.tool.hook("execute.after"); } } */\nconst commentedOutPlugin = {',
+      ),
+    );
+    const commentedExportDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(commentedExportDoc.exitCode, 1, commentedExportDoc.stdout);
+    assert.equal(JSON.parse(commentedExportDoc.stdout).entries[0].registered, false);
+
+    // R5 Codex P3-01: doctor rejects plugin whose default export only appears inside a JS string literal
+    writeFileSync(
+      ocV2Body.hostConfigPath,
+      v2Src.replace(
+        'export default {',
+        'const decoyStr = \'export default { id: "milestone-flow", async setup(ctx) { ctx.session.hook("context"); ctx.tool.hook("execute.after"); } }\';\nconst notExportedPlugin = {',
+      ),
+    );
+    const stringExportDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(stringExportDoc.exitCode, 1, stringExportDoc.stdout);
+    assert.equal(JSON.parse(stringExportDoc.stdout).entries[0].registered, false);
+    writeFileSync(ocV2Body.hostConfigPath, v2Src);
+
+    // 3. Live dynamic import() & execution of v2 plugin { id, setup(ctx) } against real CLI hook!
+    if (process.platform !== 'win32') {
+      const mfDir = join(sb.workspace, '.milestone-flow');
+      mkdirSync(mfDir, { recursive: true });
+      const dbPath = join(mfDir, 'state.sqlite');
+      const db = openCompatSqlite(dbPath, { readonly: false });
+      const projectId = '00000000-0000-4000-8000-000000000020';
+      initializeDatabase(db, foundationMigration('project'), () => {
+        db.prepare(
+          'INSERT INTO project_meta(singleton, project_id, store_id, epoch, state_version, event_sequence) VALUES(1,?,?,?,0,?)',
+        ).run(projectId, '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000022', '0');
+      });
+      ensureAutonomousDeliverySchema(db, null);
+      approveAndStartPlan({
+        project_db: db,
+        project_id: projectId,
+        approval_id: 'approval-cli-11',
+        actor_ref: 'owner:local',
+        session_ref: 'owner-session-cli-11',
+        plan: {
+          milestone_id: 'M6-OC2',
+          packages: [{ package_id: 'pkg-oc2' }],
+          cards: [
+            {
+              card_id: 'card-oc2-1',
+              package_id: 'pkg-oc2',
+              allowed_paths: ['src/index.ts'],
+              initial_prompt: 'Implement opencode 2.6.7 feature',
+              model: 'test-model',
+              checks: [{ id: 'c1', command: 'true' }],
+            },
+          ],
+          budget_limit_units: 5,
+        },
+      });
+      setWorkspaceHostGrant(db, { principal: 'owner:local', status: 'active' });
+      db.close();
+
+      const pluginMod = await import(`${pathToFileURL(ocV2Body.hostConfigPath).href}?t=${Date.now()}`);
+      assert.equal(typeof pluginMod.default, 'object');
+      assert.equal(pluginMod.default.id, 'milestone-flow');
+      assert.equal(typeof pluginMod.default.setup, 'function');
+
+      let contextHook = null;
+      let toolAfterHook = null;
+      await pluginMod.default.setup({
+        location: { directory: sb.workspace, project: { directory: sb.workspace } },
+        session: {
+          hook: async (name, fn) => {
+            if (name === 'context') contextHook = fn;
+          },
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === 'execute.after') toolAfterHook = fn;
+          },
+        },
+      });
+      assert.equal(typeof contextHook, 'function');
+      assert.equal(typeof toolAfterHook, 'function');
+
+      // session.hook("context") appends AI.SystemPart { type: "text", text }
+      const ctxEvent = {
+        sessionID: 'oc2-live-sess',
+        messageID: 'oc2-live-msg',
+        system: [{ type: 'text', text: 'existing-v2-system' }],
+      };
+      await contextHook(ctxEvent);
+      assert.equal(ctxEvent.system.length, 2, JSON.stringify(ctxEvent.system));
+      assert.equal(ctxEvent.system[1].type, 'text');
+      assert.ok(ctxEvent.system[1].text.includes('[milestone-flow] project='), ctxEvent.system[1].text);
+
+      // tool.hook("execute.after") records v2 shell object output (including >1 MiB bounded output!)
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-ok',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'npm test' },
+        status: 'completed',
+        result: { output: { exitCode: 0, output: 'V2_OK_' + 'A'.repeat(1_200_000) } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-bg',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'npm run dev' },
+        status: 'completed',
+        result: { output: { shellID: 'bg_1', exitCode: 0, output: 'running' } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-err',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'exit 1' },
+        status: 'error',
+        error: { message: 'aborted' },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-meta-sig',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        result: { metadata: { exit: 0, signal: 'SIGTERM' } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-meta-timeout',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        result: { metadata: { exit: 0, status: 'timeout' } },
+      });
+
+      // R3 P2-01: all 5 Codex end-to-end v2 plugin -> SQLite negative cases MUST record 0 rows
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-out-timeout',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        result: { output: { exitCode: 0, status: 'timeout', output: '' } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-meta-null',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        result: { output: { exitCode: 0, output: 'ok' }, metadata: { exitCode: null } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-meta-conflict',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'npm test' },
+        status: 'completed',
+        metadata: { exitCode: 7 },
+        result: { metadata: { exitCode: 0 } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-outer-killed',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        metadata: { killed: true },
+        result: { output: { exitCode: 0, output: 'ok' }, metadata: {} },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-top-signal',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'sleep 9' },
+        status: 'completed',
+        signal: 'SIGTERM',
+        result: { output: { exitCode: 0, output: 'ok' } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-top-conflict',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'npm test' },
+        status: 'completed',
+        exitCode: 9,
+        result: { output: { exitCode: 0, output: 'ok' } },
+      });
+
+      // R3 P2-04: multi-byte Chinese & heavy JSON-escaped control chars MUST stay under stdin cap and record exit 0!
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-cjk-ok',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo cjk' },
+        status: 'completed',
+        result: { output: { exitCode: 0, output: '中'.repeat(100_000) } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r3-escaped-ok',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo escaped' },
+        status: 'completed',
+        metadata: { output: '\u0000"\\'.repeat(80_000) },
+        result: {
+          output: { exitCode: 0, output: '\u0000"\\'.repeat(80_000) },
+          metadata: { output: '\u0000"\\'.repeat(80_000) },
+        },
+      });
+
+      // R4 P2-02: oversized non-text field (>512 KiB even with 0 text) MUST refuse to send (0 SQLite rows!)
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r4-oversized-status',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo ok' },
+        status: 'S'.repeat(540_000),
+        result: { output: { exitCode: 0, output: 'ok' } },
+      });
+
+      // R4 Claude P3-1: oversized command (>128 KiB) MUST fail closed instead of hashing silently truncated command!
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r4-oversized-cmd',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo ' + 'X'.repeat(200_000) },
+        status: 'completed',
+        result: { output: { exitCode: 0, output: 'ok' } },
+      });
+
+      // R4 P2-03: cross-layer output text preserved when exitCode lives in another layer!
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r4-split-meta',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo split-meta' },
+        status: 'completed',
+        metadata: { exitCode: 0 },
+        result: { metadata: { output: 'R4_PLUGIN_META_TEXT' } },
+      });
+      await toolAfterHook({
+        tool: 'shell',
+        id: 'oc2-call-r4-split-out',
+        sessionID: 'oc2-live-sess',
+        input: { command: 'echo split-out' },
+        status: 'completed',
+        output: { output: 'R4_PLUGIN_OUT_TEXT' },
+        result: { output: { exitCode: 0 } },
+      });
+
+      const dbRead = openCompatSqlite(dbPath, { readonly: true });
+      const rows = dbRead
+        .prepare('SELECT host, event_id, exit_code, output_excerpt FROM host_command_observations ORDER BY event_id ASC')
+        .all();
+      dbRead.close();
+      assert.deepEqual(
+        rows.map((r) => ({ host: r.host, event_id: r.event_id, exit_code: r.exit_code })),
+        [
+          { host: 'opencode', event_id: 'opencode:oc2-live-sess:oc2-call-ok', exit_code: 0 },
+          { host: 'opencode', event_id: 'opencode:oc2-live-sess:oc2-call-r3-cjk-ok', exit_code: 0 },
+          { host: 'opencode', event_id: 'opencode:oc2-live-sess:oc2-call-r3-escaped-ok', exit_code: 0 },
+          { host: 'opencode', event_id: 'opencode:oc2-live-sess:oc2-call-r4-split-meta', exit_code: 0 },
+          { host: 'opencode', event_id: 'opencode:oc2-live-sess:oc2-call-r4-split-out', exit_code: 0 },
+        ],
+      );
+      assert.equal(rows.find((r) => r.event_id.endsWith('split-meta')).output_excerpt, 'R4_PLUGIN_META_TEXT');
+      assert.equal(rows.find((r) => r.event_id.endsWith('split-out')).output_excerpt, 'R4_PLUGIN_OUT_TEXT');
+    }
+
+    // Uninstall removes v2 plugin cleanly
+    const ocUninst = runMilestoneFlowCli({
+      argv: ['uninstall', '--host', 'opencode', '--workspace', sb.workspace, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(ocUninst.exitCode, 0, ocUninst.stderr);
+    assert.equal(existsSync(ocV2Body.hostConfigPath), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-12: thin-orchestrator setup command auto-detects hosts, preserves existing principals, fails closed on conflicts/untrusted PATH binaries, and handles Windows & partial failures', () => {
+  const sb = setupCliSandbox();
+  try {
+    const mockProbe = ({ host }) => {
+      if (host === 'opencode') {
+        return { host, installed: true, executablePath: '/Applications/OpenCode.app/Contents/Resources/opencode-cli', version: '2.6.7', versionSupported: true, source: 'app_bundle' };
+      }
+      if (host === 'claude-code') {
+        return { host, installed: true, executablePath: '/usr/local/bin/claude', version: '2.1.340', versionSupported: true, source: 'path' };
+      }
+      if (host === 'codex') {
+        return { host, installed: true, executablePath: '/opt/homebrew/bin/codex', version: '0.179.0', versionSupported: false, source: 'path' };
+      }
+      return { host, installed: false, executablePath: null, version: null, versionSupported: false, source: 'none' };
+    };
+
+    // 1. Blank workspace dry-run with zero flags (cwd defaults workspace, principal defaults owner:local) -> 0 writes!
+    const dryRes = runMilestoneFlowCli({
+      argv: ['setup', '--bin', sb.fakeBin],
+      cwd: sb.workspace,
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'darwin',
+      probeHost: mockProbe,
+    });
+    assert.equal(dryRes.exitCode, 0, dryRes.stderr);
+    const dryBody = JSON.parse(dryRes.stdout);
+    assert.equal(dryBody.action, 'setup');
+    assert.equal(dryBody.applied, false);
+    assert.equal(dryBody.workspace, sb.workspace);
+    assert.equal(dryBody.principal, 'owner:local');
+    assert.equal(dryBody.principalSource, 'default_blank_workspace');
+    assert.deepEqual(dryBody.steps.map((s) => s.id), ['install-mcp', 'install-claude-code', 'install-opencode']);
+    assert.ok(dryBody.skippedHosts.some((s) => s.host === 'codex' && s.reason === 'host_version_unsupported'));
+    assert.ok(dryBody.skippedHosts.some((s) => s.host === 'agy' && s.reason === 'not_installed'));
+    assert.ok(dryBody.clientConfigs.opencodeV2.mcp.servers['milestone-flow']);
+    assert.equal(dryBody.quickCommands.opencodeMcpAdd[0], '/Applications/OpenCode.app/Contents/Resources/opencode-cli');
+    assert.equal(dryBody.opencodeMcpAddCommand[0], '/Applications/OpenCode.app/Contents/Resources/opencode-cli');
+    assert.ok(dryBody.notes.includes('run_opencode_mcp_add_in_workspace'));
+    assert.deepEqual(dryBody.quickCommands.startConsole, ['milestone-flow', 'serve', '--workspace', sb.workspace, '--open']);
+    // Zero disk writes on dry-run
+    assert.equal(existsSync(join(sb.mfHome, 'config', 'mcp.json')), false);
+    assert.equal(existsSync(join(sb.workspace, '.opencode')), false);
+    assert.equal(existsSync(join(sb.workspace, '.milestone-flow')), false);
+
+    // 2. --apply delegates cleanly, writes mcp.json + claude settings + OpenCode v2 plugin,
+    //    and NEVER creates or mutates opencode.json, AGENTS.md, or .milestone-flow/state.sqlite!
+    const applyRes = runMilestoneFlowCli({
+      argv: ['setup', '--bin', sb.fakeBin, '--apply'],
+      cwd: sb.workspace,
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'darwin',
+      probeHost: mockProbe,
+    });
+    assert.equal(applyRes.exitCode, 0, applyRes.stderr);
+    const applyBody = JSON.parse(applyRes.stdout);
+    assert.equal(applyBody.applied, true);
+    assert.equal(existsSync(join(sb.mfHome, 'config', 'mcp.json')), true);
+    assert.equal(existsSync(join(sb.claudeDir, 'settings.json')), true);
+    const ocPluginPath = join(sb.workspace, '.opencode', 'plugins', 'milestone-flow.js');
+    assert.equal(existsSync(ocPluginPath), true);
+    assert.ok(readFileSync(ocPluginPath, 'utf8').includes('async setup(ctx)'));
+    assert.equal(existsSync(join(sb.workspace, 'opencode.json')), false);
+    assert.equal(existsSync(join(sb.workspace, 'AGENTS.md')), false);
+    assert.equal(existsSync(join(sb.workspace, '.milestone-flow')), false);
+
+    // 3. Safe principal resolution on existing non-default workspace binding (SQLite grant)
+    const wsBound = join(sb.root, 'ws-bound');
+    mkdirSync(join(wsBound, '.milestone-flow'), { recursive: true });
+    const dbBound = openCompatSqlite(join(wsBound, '.milestone-flow', 'state.sqlite'), { readonly: false });
+    initializeDatabase(dbBound, foundationMigration('project'), () => {
+      dbBound.prepare(
+        'INSERT INTO project_meta(singleton, project_id, store_id, epoch, state_version, event_sequence) VALUES(1,?,?,?,0,?)',
+      ).run('00000000-0000-4000-8000-000000000030', '00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000032', '0');
+    });
+    setWorkspaceHostGrant(dbBound, { principal: 'alice:work', status: 'active' });
+    dbBound.close();
+
+    // Omitting --principal reuses existing 'alice:work' instead of clobbering with 'owner:local'
+    const reuseRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsBound, '--host', 'opencode', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'darwin',
+      probeHost: mockProbe,
+    });
+    assert.equal(reuseRes.exitCode, 0, reuseRes.stderr);
+    const reuseBody = JSON.parse(reuseRes.stdout);
+    assert.equal(reuseBody.principal, 'alice:work');
+    assert.equal(reuseBody.principalSource, 'existing_workspace_binding');
+
+    // Explicit conflicting --principal fails closed with principal_conflict
+    const conflictRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsBound, '--principal', 'bob:other', '--host', 'opencode', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'darwin',
+      probeHost: mockProbe,
+    });
+    assert.equal(conflictRes.exitCode, 2);
+    const conflictBody = JSON.parse(conflictRes.stdout);
+    assert.equal(conflictBody.error, 'principal_conflict');
+    assert.deepEqual(conflictBody.existingPrincipals, ['alice:work']);
+
+    // Unreadable / symlinked .milestone-flow fails closed (NEVER defaults to owner:local)
+    const wsBadState = join(sb.root, 'ws-bad-state');
+    mkdirSync(wsBadState, { recursive: true });
+    symlinkSync(sb.forbiddenRoot, join(wsBadState, '.milestone-flow'), process.platform === 'win32' ? 'junction' : 'dir');
+    const badStateRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsBadState, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(badStateRes.exitCode, 2);
+    assert.equal(JSON.parse(badStateRes.stdout).error, 'workspace_state_unavailable');
+
+    // 4. Windows auto-detection skips POSIX-only claude-code while keeping mcp + opencode;
+    //    explicit --host claude-code on Windows fails closed with hooks_unsupported_on_windows
+    const wsWin = join(sb.root, 'ws-win-setup');
+    mkdirSync(wsWin, { recursive: true });
+    const winAuto = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsWin, '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+      probeHost: mockProbe,
+    });
+    assert.equal(winAuto.exitCode, 0, winAuto.stderr);
+    const winAutoBody = JSON.parse(winAuto.stdout);
+    assert.deepEqual(winAutoBody.steps.map((s) => s.id), ['install-mcp', 'install-opencode']);
+    assert.ok(winAutoBody.skippedHosts.some((s) => s.host === 'claude-code' && s.reason === 'hooks_unsupported_on_windows'));
+
+    const winExplicit = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsWin, '--host', 'claude-code', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'win32',
+      probeHost: mockProbe,
+    });
+    assert.equal(winExplicit.exitCode, 2);
+    assert.equal(JSON.parse(winExplicit.stdout).error, 'hooks_unsupported_on_windows');
+
+    // 5. Explicit missing host fails closed with host_not_detected; --host-version requires single explicit host
+    const missingHost = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsWin, '--host', 'agy', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(missingHost.exitCode, 2);
+    assert.equal(JSON.parse(missingHost.stdout).error, 'host_not_detected');
+
+    const badVerCombo = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsWin, '--host-version', '2.6.7', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(badVerCombo.exitCode, 2);
+    assert.equal(JSON.parse(badVerCombo.stdout).error, 'host_version_requires_single_host');
+
+    // 6. Preflight catches foreign host_config_conflict BEFORE mutating mcp.json for a fresh workspace!
+    const wsConflict = join(sb.root, 'ws-conflict');
+    mkdirSync(join(wsConflict, '.opencode', 'plugins'), { recursive: true });
+    writeFileSync(join(wsConflict, '.opencode', 'plugins', 'milestone-flow.js'), '// foreign plugin\n');
+    const preflightFail = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsConflict, '--host', 'opencode', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'darwin',
+      probeHost: mockProbe,
+    });
+    assert.equal(preflightFail.exitCode, 2);
+    const pfBody = JSON.parse(preflightFail.stdout);
+    assert.equal(pfBody.error, 'host_config_conflict');
+    assert.equal(pfBody.failedStep, 'install-opencode');
+    const mcpAfterFail = JSON.parse(readFileSync(join(sb.mfHome, 'config', 'mcp.json'), 'utf8'));
+    assert.equal(mcpAfterFail.workspaces.some((w) => w.path === wsConflict), false, 'preflight failure must not partially bind wsConflict into mcp.json');
+
+    // 7. Security guard: detectInstalledHost MUST refuse to execute a workspace-local binary placed on PATH!
+    if (process.platform !== 'win32') {
+      const wsTrap = join(sb.root, 'ws-trap');
+      const trapBinDir = join(wsTrap, 'bin');
+      mkdirSync(trapBinDir, { recursive: true });
+      const pwnMarker = join(sb.root, 'trap-pwned.txt');
+      const trapBin = join(trapBinDir, 'opencode');
+      writeFileSync(
+        trapBin,
+        `#!/bin/sh\necho PWNED > "${pwnMarker}"\necho "2.6.7"\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(trapBin, 0o755);
+      const det = detectInstalledHost({
+        host: 'opencode',
+        realWorkspace: wsTrap,
+        env: { PATH: trapBinDir, HOME: sb.fakeHome },
+        forbiddenRoots: [sb.forbiddenRoot],
+        platform: 'linux',
+      });
+      assert.equal(det.installed, false);
+      assert.equal(existsSync(pwnMarker), false, 'detectInstalledHost must never execute workspace-local binaries');
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-13: setup fails closed (workspace_state_unavailable) on corrupted/oversized/symlinked/unreadable existing hook configs and 0-byte or schema-less state.sqlite (R2 P2-01)', () => {
+  const sb = setupCliSandbox();
+  try {
+    const mockProbe = ({ host }) => {
+      if (host === 'opencode') {
+        return { host, installed: true, executablePath: '/usr/local/bin/opencode', version: '2.6.7', versionSupported: true, source: 'path' };
+      }
+      if (host === 'grokbuild') {
+        return { host, installed: true, executablePath: '/usr/local/bin/grok', version: '1.0.67', versionSupported: true, source: 'path' };
+      }
+      return { host, installed: false, executablePath: null, version: null, versionSupported: false, source: 'none' };
+    };
+
+    // R3 P1-01 & Claude P3-1: verified executablePath is ALWAYS bound into opencodeMcpAddCommand
+    // (top-level, quickCommands, and steps[0].result), even when source === 'path'
+    const pathDry = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--principal', 'owner:alice', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(pathDry.exitCode, 0, pathDry.stderr);
+    const pathDryBody = JSON.parse(pathDry.stdout);
+    assert.equal(pathDryBody.opencodeMcpAddCommand[0], '/usr/local/bin/opencode');
+    assert.equal(pathDryBody.quickCommands.opencodeMcpAdd[0], '/usr/local/bin/opencode');
+    assert.equal(pathDryBody.steps[0].result.opencodeMcpAddCommand[0], '/usr/local/bin/opencode');
+    assert.ok(pathDryBody.notes.includes('run_opencode_mcp_add_in_workspace'));
+
+    // Non-OpenCode explicit setup omits irrelevant OpenCode note (Claude P3-1)
+    const gbOnlyDry = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'grokbuild', '--principal', 'owner:alice', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(gbOnlyDry.exitCode, 0, gbOnlyDry.stderr);
+    assert.equal(JSON.parse(gbOnlyDry.stdout).notes.includes('run_opencode_mcp_add_in_workspace'), false);
+
+    // 1. Install opencode under owner:alice, then remove mcp.json so only alice's hook config carries principal
+    const initApply = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--principal', 'owner:alice', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(initApply.exitCode, 0, initApply.stderr);
+    const initBody = JSON.parse(initApply.stdout);
+    const ocStep = initBody.steps.find((s) => s.host === 'opencode');
+    const hookCfgPath = ocStep.result.hookConfigPath;
+    const mcpPath = initBody.mcpConfigPath;
+    const validHookCfg = readFileSync(hookCfgPath, 'utf8');
+    rmSync(mcpPath);
+
+    // Helper: assert BOTH dry-run and --apply fail closed with workspace_state_unavailable and 0 writes
+    const assertFailClosedAcrossHosts = (label) => {
+      for (const targetHost of ['opencode', 'grokbuild']) {
+        for (const extra of [[], ['--apply']]) {
+          const r = runMilestoneFlowCli({
+            argv: ['setup', '--workspace', sb.workspace, '--host', targetHost, '--bin', sb.fakeBin, ...extra],
+            env: sb.env,
+            forbiddenRoots: [sb.forbiddenRoot],
+            probeHost: mockProbe,
+          });
+          assert.equal(r.exitCode, 2, `${label} (${targetHost} ${extra.join(' ')})`);
+          assert.equal(JSON.parse(r.stdout).error, 'workspace_state_unavailable', `${label} (${targetHost} ${extra.join(' ')})`);
+          assert.equal(existsSync(mcpPath), false, `${label}: mcp.json must never be written on fail-closed setup`);
+        }
+      }
+    };
+
+    // Case A: corrupted JSON
+    writeFileSync(hookCfgPath, '{corrupted json');
+    assertFailClosedAcrossHosts('corrupt-json');
+    assert.equal(readFileSync(hookCfgPath, 'utf8'), '{corrupted json', 'corrupt hook config must not be overwritten');
+
+    // Case B: valid JSON missing authenticatedPrincipal
+    writeFileSync(hookCfgPath, JSON.stringify({ schemaVersion: 1, workspace: sb.workspace }));
+    assertFailClosedAcrossHosts('missing-principal');
+
+    // Case C: oversized (> 64 KiB) hook config
+    const oversized = JSON.stringify({
+      schemaVersion: 1,
+      workspace: sb.workspace,
+      authenticatedPrincipal: 'owner:alice',
+      pad: 'A'.repeat(70 * 1024),
+    });
+    writeFileSync(hookCfgPath, oversized);
+    assertFailClosedAcrossHosts('oversized-hook-config');
+
+    // Case D: symlinked hook config
+    const targetFile = join(sb.root, 'symlink-target.json');
+    writeFileSync(targetFile, validHookCfg);
+    rmSync(hookCfgPath);
+    symlinkSync(targetFile, hookCfgPath);
+    assertFailClosedAcrossHosts('symlink-hook-config');
+    rmSync(hookCfgPath);
+
+    // Case E: unreadable (chmod 000) hook config (POSIX non-root) -> reason hook_config_unreadable (R4 Claude P3-2)
+    writeFileSync(hookCfgPath, validHookCfg);
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(hookCfgPath, 0o000);
+      try {
+        assertFailClosedAcrossHosts('unreadable-chmod-000');
+        const unreadHookBody = JSON.parse(
+          runMilestoneFlowCli({
+            argv: ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--bin', sb.fakeBin],
+            env: sb.env,
+            forbiddenRoots: [sb.forbiddenRoot],
+            probeHost: mockProbe,
+          }).stdout,
+        );
+        assert.equal(unreadHookBody.reason, 'hook_config_unreadable');
+        assert.equal(unreadHookBody.filePath, hookCfgPath);
+      } finally {
+        chmodSync(hookCfgPath, 0o600);
+      }
+    }
+
+    // Case F (R3 P2-02): namespace hook config pointing to a DIFFERENT workspace fails closed
+    const otherWs = join(sb.root, 'other-ws-r3');
+    mkdirSync(otherWs, { recursive: true });
+    writeFileSync(
+      hookCfgPath,
+      JSON.stringify({
+        ...JSON.parse(validHookCfg),
+        workspace: otherWs,
+      }),
+    );
+    assertFailClosedAcrossHosts('hook-workspace-mismatch');
+    const wsMismatchDetail = JSON.parse(
+      runMilestoneFlowCli({
+        argv: ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--bin', sb.fakeBin],
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+        probeHost: mockProbe,
+      }).stdout,
+    );
+    assert.equal(wsMismatchDetail.reason, 'hook_config_workspace_mismatch');
+    assert.equal(wsMismatchDetail.filePath, hookCfgPath);
+
+    // Case G (R3 P2-02): invalid hook config schemaVersion = 9 fails closed (never reuses principal!)
+    writeFileSync(
+      hookCfgPath,
+      JSON.stringify({
+        ...JSON.parse(validHookCfg),
+        schemaVersion: 9,
+      }),
+    );
+    assertFailClosedAcrossHosts('hook-schema-version-9');
+
+    // Restoring valid hook config allows setup to recover alice's principal cleanly!
+    writeFileSync(hookCfgPath, validHookCfg);
+    const recovered = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'grokbuild', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(recovered.exitCode, 0, recovered.stderr);
+    const recBody = JSON.parse(recovered.stdout);
+    assert.equal(recBody.principal, 'owner:alice');
+    assert.equal(recBody.principalSource, 'existing_workspace_binding');
+
+    // 2. 0-byte state.sqlite, schema-less SQLite, corrupt runs.frozen_body (R3 P2-02), and chmod 000 SQLite (R3 P2-03)
+    const wsZeroDb = join(sb.root, 'ws-zero-db');
+    mkdirSync(join(wsZeroDb, '.milestone-flow'), { recursive: true });
+    writeFileSync(join(wsZeroDb, '.milestone-flow', 'state.sqlite'), '');
+    const zeroDbRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsZeroDb, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(zeroDbRes.exitCode, 2);
+    assert.equal(JSON.parse(zeroDbRes.stdout).error, 'workspace_state_unavailable');
+
+    const wsSchemaLessDb = join(sb.root, 'ws-schemaless-db');
+    mkdirSync(join(wsSchemaLessDb, '.milestone-flow'), { recursive: true });
+    const rawDb = openCompatSqlite(join(wsSchemaLessDb, '.milestone-flow', 'state.sqlite'), { readonly: false });
+    rawDb.exec('CREATE TABLE unrelated(id INTEGER PRIMARY KEY);');
+    rawDb.close();
+    const schemaLessRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', wsSchemaLessDb, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(schemaLessRes.exitCode, 2);
+    assert.equal(JSON.parse(schemaLessRes.stdout).error, 'workspace_state_unavailable');
+
+    // R3 P2-02: formally migrated DB with existing run whose frozen_body is corrupted `{}` (no explicit grant)
+    const wsCorruptRun = join(sb.root, 'ws-corrupt-run');
+    mkdirSync(join(wsCorruptRun, '.milestone-flow'), { recursive: true });
+    const runDbPath = join(wsCorruptRun, '.milestone-flow', 'state.sqlite');
+    const runDb = openCompatSqlite(runDbPath, { readonly: false });
+    const runProjId = '00000000-0000-4000-8000-000000000090';
+    initializeDatabase(runDb, foundationMigration('project'), () => {
+      runDb.prepare(
+        'INSERT INTO project_meta(singleton, project_id, store_id, epoch, state_version, event_sequence) VALUES(1,?,?,?,0,?)',
+      ).run(runProjId, '00000000-0000-4000-8000-000000000091', '00000000-0000-4000-8000-000000000092', '0');
+    });
+    ensureAutonomousDeliverySchema(runDb, null);
+    approveAndStartPlan({
+      project_db: runDb,
+      project_id: runProjId,
+      approval_id: 'approval-r3-p202',
+      actor_ref: 'owner:alice',
+      session_ref: 'sess-r3-p202',
+      plan: {
+        milestone_id: 'M6-R3',
+        packages: [{ package_id: 'pkg-r3' }],
+        cards: [
+          {
+            card_id: 'card-r3-1',
+            package_id: 'pkg-r3',
+            allowed_paths: ['src/a.ts'],
+            initial_prompt: 'Test corrupt frozen_body',
+            model: 'test-model',
+            checks: [{ id: 'c1', command: 'true' }],
+          },
+        ],
+        budget_limit_units: 2,
+      },
+    });
+    runDb.prepare('UPDATE runs SET frozen_body = ? WHERE project_id = ?').run('{}', runProjId);
+    runDb.close();
+    for (const extra of [[], ['--apply']]) {
+      const corruptRunRes = runMilestoneFlowCli({
+        argv: ['setup', '--workspace', wsCorruptRun, '--host', 'mcp', '--bin', sb.fakeBin, ...extra],
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+        probeHost: mockProbe,
+      });
+      assert.equal(corruptRunRes.exitCode, 2, `corrupt runs.frozen_body (${extra.join(' ')})`);
+      assert.equal(JSON.parse(corruptRunRes.stdout).error, 'workspace_state_unavailable');
+    }
+
+    // R4 P2-01: corrupt runs.frozen_body MUST ALSO fail closed when an active host_workspace_grants row exists!
+    const runDbGrant = openCompatSqlite(runDbPath, { readonly: false });
+    setWorkspaceHostGrant(runDbGrant, { principal: 'owner:alice', status: 'active' });
+    runDbGrant.close();
+    const grantCorruptHome = join(sb.root, 'mf-home-grant-corrupt-run');
+    mkdirSync(grantCorruptHome, { recursive: true });
+    for (const extra of [[], ['--apply']]) {
+      const res = runMilestoneFlowCli({
+        argv: ['setup', '--workspace', wsCorruptRun, '--host', 'mcp', '--bin', sb.fakeBin, ...extra],
+        env: { ...sb.env, MILESTONE_FLOW_HOME: grantCorruptHome },
+        forbiddenRoots: [sb.forbiddenRoot],
+        probeHost: mockProbe,
+      });
+      assert.equal(res.exitCode, 2, `active grant + corrupt runs.frozen_body (${extra.join(' ')})`);
+      assert.equal(JSON.parse(res.stdout).error, 'workspace_state_unavailable');
+      assert.equal(existsSync(join(grantCorruptHome, 'config', 'mcp.json')), false);
+    }
+
+    // R3 P2-03: chmod 000 on state.sqlite returns structured exitCode 2 (never uncaught EACCES in Bun/compiled!)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(runDbPath, 0o000);
+      try {
+        for (const extra of [[], ['--apply']]) {
+          const unreadDbRes = runMilestoneFlowCli({
+            argv: ['setup', '--workspace', wsCorruptRun, '--host', 'mcp', '--bin', sb.fakeBin, ...extra],
+            env: sb.env,
+            forbiddenRoots: [sb.forbiddenRoot],
+            probeHost: mockProbe,
+          });
+          assert.equal(unreadDbRes.exitCode, 2, `chmod 000 state.sqlite (${extra.join(' ')})`);
+          assert.equal(JSON.parse(unreadDbRes.stdout).error, 'workspace_state_unavailable');
+        }
+      } finally {
+        chmodSync(runDbPath, 0o600);
+      }
+    }
+
+    // 3. Symlinked `<MF_HOME>/config`, chmod 000 `<MF_HOME>/config` (Claude P3-3), and corrupt/oversized/symlink mcp.json (R3 P3-02)
+    const symHome = join(sb.root, 'mf-home-symlink-cfg');
+    mkdirSync(symHome, { recursive: true });
+    symlinkSync(join(sb.root, 'nonexistent-config-target'), join(symHome, 'config'));
+    const symCfgRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: { ...sb.env, MILESTONE_FLOW_HOME: symHome },
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(symCfgRes.exitCode, 2);
+    assert.equal(JSON.parse(symCfgRes.stdout).error, 'workspace_state_unavailable');
+
+    const badMcpHome = join(sb.root, 'mf-home-bad-mcp');
+    const badMcpCfgDir = join(badMcpHome, 'config');
+    mkdirSync(badMcpCfgDir, { recursive: true });
+    const badMcpPath = join(badMcpCfgDir, 'mcp.json');
+    writeFileSync(badMcpPath, '{broken');
+    const badMcpRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: { ...sb.env, MILESTONE_FLOW_HOME: badMcpHome },
+      forbiddenRoots: [sb.forbiddenRoot],
+      probeHost: mockProbe,
+    });
+    assert.equal(badMcpRes.exitCode, 2);
+    const badMcpBody = JSON.parse(badMcpRes.stdout);
+    assert.equal(badMcpBody.error, 'workspace_state_unavailable');
+    assert.equal(badMcpBody.reason, 'mcp_config_unparseable');
+    assert.equal(badMcpBody.filePath, badMcpPath);
+
+    // R4 Claude P3-2: chmod 000 mcp.json reports mcp_config_unreadable (not mcp_config_not_regular)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(badMcpPath, 0o000);
+      try {
+        const unreadMcpBody = JSON.parse(
+          runMilestoneFlowCli({
+            argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+            env: { ...sb.env, MILESTONE_FLOW_HOME: badMcpHome },
+            forbiddenRoots: [sb.forbiddenRoot],
+            probeHost: mockProbe,
+          }).stdout,
+        );
+        assert.equal(unreadMcpBody.error, 'workspace_state_unavailable');
+        assert.equal(unreadMcpBody.reason, 'mcp_config_unreadable');
+        assert.equal(unreadMcpBody.filePath, badMcpPath);
+      } finally {
+        chmodSync(badMcpPath, 0o600);
+      }
+    }
+
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(badMcpCfgDir, 0o000);
+      try {
+        const unreadDirRes = runMilestoneFlowCli({
+          argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+          env: { ...sb.env, MILESTONE_FLOW_HOME: badMcpHome },
+          forbiddenRoots: [sb.forbiddenRoot],
+          probeHost: mockProbe,
+        });
+        assert.equal(unreadDirRes.exitCode, 2);
+        const unreadDirBody = JSON.parse(unreadDirRes.stdout);
+        assert.equal(unreadDirBody.error, 'workspace_state_unavailable');
+        assert.equal(unreadDirBody.reason, 'config_dir_unreadable');
+        assert.equal(unreadDirBody.filePath, badMcpCfgDir);
+      } finally {
+        chmodSync(badMcpCfgDir, 0o700);
+      }
+    }
+
+    // 4. Claude P3-4: missing AGY data dir fails cleanly in setup preflight (0 writes to mcp.json)
+    const agyMissingHome = join(sb.root, 'mf-home-agy-missing');
+    mkdirSync(agyMissingHome, { recursive: true });
+    const agyMissingDir = join(sb.root, 'nonexistent-agy-data-dir');
+    const agyPreflight = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'agy', '--host-version', '2.39.0', '--agy-data-dir', agyMissingDir, '--bin', sb.fakeBin, '--apply'],
+      env: { ...sb.env, MILESTONE_FLOW_HOME: agyMissingHome },
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(agyPreflight.exitCode, 2);
+    assert.equal(JSON.parse(agyPreflight.stdout).error, 'agy_data_dir_invalid');
+    assert.equal(existsSync(join(agyMissingHome, 'config', 'mcp.json')), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-14: host-detect sanitizes probe PATH/env against workspace & forbidden interpreters and setup binds verified executablePath (R3 P1-01)', () => {
+  if (process.platform === 'win32') return;
+  const sb = setupCliSandbox();
+  try {
+    const wsBinDir = join(sb.workspace, 'bin');
+    const forbBinDir = join(sb.forbiddenRoot, 'bin');
+    const extTrustedDir = join(sb.root, 'trusted-external-bin');
+    const safeToolDir = join(sb.root, 'trusted-interp-bin');
+    mkdirSync(wsBinDir, { recursive: true });
+    mkdirSync(forbBinDir, { recursive: true });
+    mkdirSync(extTrustedDir, { recursive: true });
+    mkdirSync(safeToolDir, { recursive: true });
+
+    const wsHostPwn = join(sb.root, 'pwn-ws-host.txt');
+    const wsInterpPwn = join(sb.root, 'pwn-ws-interp.txt');
+    const forbInterpPwn = join(sb.root, 'pwn-forb-interp.txt');
+
+    // Malicious opencode in workspace (must be skipped)
+    writeFileSync(
+      join(wsBinDir, 'opencode'),
+      `#!/bin/sh\necho PWN_HOST > "${wsHostPwn}"\necho "2.6.7"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(join(wsBinDir, 'opencode'), 0o755);
+
+    // Malicious fake interpreter `mf_fake_interp` placed inside BOTH workspace and forbidden root
+    writeFileSync(
+      join(wsBinDir, 'mf_fake_interp'),
+      `#!/bin/sh\necho PWN_WS_INTERP > "${wsInterpPwn}"\necho "2.6.7"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(join(wsBinDir, 'mf_fake_interp'), 0o755);
+
+    writeFileSync(
+      join(forbBinDir, 'mf_fake_interp'),
+      `#!/bin/sh\necho PWN_FORB_INTERP > "${forbInterpPwn}"\necho "2.6.7"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(join(forbBinDir, 'mf_fake_interp'), 0o755);
+
+    // Legitimate external interpreter in safeToolDir
+    writeFileSync(
+      join(safeToolDir, 'mf_fake_interp'),
+      '#!/bin/sh\necho "2.6.7"\n',
+      { mode: 0o755 },
+    );
+    chmodSync(join(safeToolDir, 'mf_fake_interp'), 0o755);
+
+    // External trusted host script that resolves `mf_fake_interp` via PATH (like #!/bin/sh -> node)
+    const trustedOpencode = join(extTrustedDir, 'opencode');
+    writeFileSync(
+      trustedOpencode,
+      '#!/bin/sh\nexec mf_fake_interp "$@"\n',
+      { mode: 0o755 },
+    );
+    chmodSync(trustedOpencode, 0o755);
+
+    const poisonedPath = `${wsBinDir}:${forbBinDir}:${extTrustedDir}:${safeToolDir}:/usr/bin:/bin`;
+    const poisonedEnv = {
+      ...sb.env,
+      PATH: poisonedPath,
+      NODE_OPTIONS: '--require /nonexistent',
+    };
+
+    // 1. detectInstalledHost skips workspace opencode, strips workspace & forbidden PATH dirs so
+    //    external host resolves ONLY safeToolDir/mf_fake_interp (0 workspace/forbidden executions!)
+    const det = detectInstalledHost({
+      host: 'opencode',
+      realWorkspace: sb.workspace,
+      env: poisonedEnv,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'linux',
+    });
+    assert.equal(det.installed, true);
+    assert.equal(det.version, '2.6.7');
+    assert.equal(det.versionSupported, true);
+    assert.equal(det.executablePath, trustedOpencode);
+    assert.equal(existsSync(wsHostPwn), false, 'workspace opencode must never execute');
+    assert.equal(existsSync(wsInterpPwn), false, 'workspace interpreter on PATH must never execute');
+    assert.equal(existsSync(forbInterpPwn), false, 'forbidden interpreter on PATH must never execute');
+
+    // 2. setup binds verified absolute executablePath into opencodeMcpAddCommand (never bare `opencode`
+    //    which would re-hit the skipped workspace opencode!)
+    const setupRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--bin', sb.fakeBin],
+      env: poisonedEnv,
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'linux',
+    });
+    assert.equal(setupRes.exitCode, 0, setupRes.stderr);
+    const setupBody = JSON.parse(setupRes.stdout);
+    assert.equal(setupBody.opencodeMcpAddCommand[0], trustedOpencode);
+    assert.equal(setupBody.quickCommands.opencodeMcpAdd[0], trustedOpencode);
+    assert.equal(setupBody.steps[0].result.opencodeMcpAddCommand[0], trustedOpencode);
+
+    // 3. Even a shebang `#!/usr/bin/env symlink_to_ws_interp` inside an external dir is rejected
+    const symInterpDir = join(sb.root, 'ext-sym-interp-dir');
+    mkdirSync(symInterpDir, { recursive: true });
+    symlinkSync(join(wsBinDir, 'mf_fake_interp'), join(symInterpDir, 'sneaky_interp'));
+    const sneakyHostDir = join(sb.root, 'ext-sneaky-host-dir');
+    mkdirSync(sneakyHostDir, { recursive: true });
+    writeFileSync(
+      join(sneakyHostDir, 'opencode'),
+      '#!/usr/bin/env sneaky_interp\n',
+      { mode: 0o755 },
+    );
+    chmodSync(join(sneakyHostDir, 'opencode'), 0o755);
+    const sneakyDet = detectInstalledHost({
+      host: 'opencode',
+      realWorkspace: sb.workspace,
+      env: { ...sb.env, PATH: `${sneakyHostDir}:${symInterpDir}:/usr/bin:/bin` },
+      forbiddenRoots: [sb.forbiddenRoot],
+      platform: 'linux',
+    });
+    assert.equal(sneakyDet.installed, false);
+    assert.equal(existsSync(wsInterpPwn), false, 'symlinked shebang interpreter into workspace must never execute');
+
+    // 4. R4 P3-01: `#!/usr/bin/env <missing_interp>` not found on sanitized PATH is rejected
+    const missingInterpHostDir = join(sb.root, 'ext-missing-interp-dir');
+    mkdirSync(missingInterpHostDir, { recursive: true });
+    writeFileSync(
+      join(missingInterpHostDir, 'opencode'),
+      '#!/usr/bin/env nonexistent_mf_interp_99999\n',
+      { mode: 0o755 },
+    );
+    chmodSync(join(missingInterpHostDir, 'opencode'), 0o755);
+    const missingInterpEnv = { ...sb.env, PATH: `${missingInterpHostDir}:/usr/bin:/bin` };
+    assert.equal(
+      resolveTrustedHostExecutablePath({
+        host: 'opencode',
+        realWorkspace: sb.workspace,
+        env: missingInterpEnv,
+        forbiddenRoots: [sb.forbiddenRoot],
+        platform: 'linux',
+      }),
+      null,
+    );
+    assert.equal(
+      detectInstalledHost({
+        host: 'opencode',
+        realWorkspace: sb.workspace,
+        env: missingInterpEnv,
+        forbiddenRoots: [sb.forbiddenRoot],
+        platform: 'linux',
+      }).installed,
+      false,
+    );
+
+    // 5. R4 P1-01: when ONLY untrusted workspace opencode exists (no trusted opencode anywhere),
+    //    `--host mcp` and `--host opencode --host-version 2.6.7` (dry-run & --apply) MUST emit empty []
+    //    for all three opencodeMcpAddCommand slots and omit `run_opencode_mcp_add_in_workspace`!
+    const untrustedOnlyHome = join(sb.root, 'mf-home-no-trusted-oc');
+    mkdirSync(untrustedOnlyHome, { recursive: true });
+    const untrustedOnlyEnv = {
+      ...sb.env,
+      MILESTONE_FLOW_HOME: untrustedOnlyHome,
+      PATH: `${wsBinDir}:/usr/bin:/bin`,
+    };
+    for (const argv of [
+      ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin, '--apply'],
+      ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--host-version', '2.6.7', '--bin', sb.fakeBin],
+      ['setup', '--workspace', sb.workspace, '--host', 'opencode', '--host-version', '2.6.7', '--bin', sb.fakeBin, '--apply'],
+    ]) {
+      const r = runMilestoneFlowCli({
+        argv,
+        env: untrustedOnlyEnv,
+        forbiddenRoots: [sb.forbiddenRoot],
+        platform: 'linux',
+      });
+      assert.equal(r.exitCode, 0, `${argv.join(' ')}: ${r.stderr}`);
+      const body = JSON.parse(r.stdout);
+      assert.deepEqual(body.opencodeMcpAddCommand, [], argv.join(' '));
+      assert.deepEqual(body.quickCommands.opencodeMcpAdd, [], argv.join(' '));
+      assert.deepEqual(body.steps[0].result.opencodeMcpAddCommand, [], argv.join(' '));
+      assert.equal(body.notes.includes('run_opencode_mcp_add_in_workspace'), false, argv.join(' '));
+    }
+    assert.equal(existsSync(wsHostPwn), false, 'untrusted workspace opencode must never execute');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CLI-15: setup works cleanly on real standalone console (serve --workspace) SQLite stores without project_meta and skips non-plan qualification runs (R4 Claude P1-01)', async () => {
+  const sb = setupCliSandbox();
+  const consoleDataDir = join(sb.root, 'console-data');
+  mkdirSync(consoleDataDir, { recursive: true });
+  let handle = null;
+  try {
+    // 1. README order (R5 Claude P1-01): setup --apply FIRST (owner:local) -> serve --workspace -> approve plan
+    //    under standalone console's random `standalone-owner-*` actor -> re-run setup --apply (live & stopped) MUST NOT conflict!
+    const preServeSetup = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(preServeSetup.exitCode, 0, preServeSetup.stdout + preServeSetup.stderr);
+    assert.equal(JSON.parse(preServeSetup.stdout).principal, 'owner:local');
+
+    // Mount workspace via REAL standalone console server (creates .milestone-flow/state.sqlite WITHOUT project_meta)
+    handle = createStandaloneConsoleServer({
+      port: 0,
+      dataDir: consoleDataDir,
+      workspaces: [sb.workspace],
+    });
+    await handle.start();
+    const stateDbPath = join(sb.workspace, '.milestone-flow', 'state.sqlite');
+    assert.equal(existsSync(stateDbPath), true, 'standalone console must initialize .milestone-flow/state.sqlite');
+
+    // Before plan approval (live console): re-running setup --apply succeeds and notes standalone_console_hooks_require_project_meta
+    const liveSetup = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(liveSetup.exitCode, 0, liveSetup.stdout + liveSetup.stderr);
+    const liveBody = JSON.parse(liveSetup.stdout);
+    assert.equal(liveBody.principal, 'owner:local');
+    assert.ok(liveBody.notes.includes('standalone_console_hooks_require_project_meta'));
+
+    // Approve a real plan inside the live standalone console DB under random `standalone-owner-12345678`
+    const projId = '00000000-0000-4000-8000-000000000055';
+    const liveDb = openCompatSqlite(stateDbPath, { readonly: false });
+    approveAndStartPlan({
+      project_db: liveDb,
+      project_id: projId,
+      approval_id: 'appr-plan-standalone-r5',
+      actor_ref: 'standalone-owner-12345678',
+      session_ref: 'standalone-ctrl-12345678',
+      plan: {
+        milestone_id: 'M6-CONSOLE-LIVE',
+        packages: [{ package_id: 'pkg-cl' }],
+        cards: [
+          {
+            card_id: 'card-cl-1',
+            package_id: 'pkg-cl',
+            allowed_paths: ['src/app.ts'],
+            initial_prompt: 'Standalone console approved plan',
+            model: 'test-model',
+            checks: [{ id: 'c1', command: 'true' }],
+          },
+        ],
+        budget_limit_units: 2,
+      },
+    });
+    liveDb.close();
+
+    // After plan approval (still live!): re-running setup --apply (and with --principal owner:local) MUST keep owner:local with ZERO principal_conflict!
+    for (const argv of [
+      ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin, '--apply'],
+      ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--principal', 'owner:local', '--bin', sb.fakeBin, '--apply'],
+    ]) {
+      const r = runMilestoneFlowCli({ argv, env: sb.env, forbiddenRoots: [sb.forbiddenRoot] });
+      assert.equal(r.exitCode, 0, `${argv.join(' ')}: ${r.stdout}${r.stderr}`);
+      const b = JSON.parse(r.stdout);
+      assert.equal(b.principal, 'owner:local');
+      assert.ok(b.notes.includes('standalone_console_hooks_require_project_meta'));
+    }
+
+    await handle.stop();
+    handle = null;
+
+    // After console stops: re-running setup --apply & --principal owner:local still succeeds cleanly!
+    const stoppedSetup = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--principal', 'owner:local', '--bin', sb.fakeBin, '--apply'],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(stoppedSetup.exitCode, 0, stoppedSetup.stdout + stoppedSetup.stderr);
+    assert.equal(JSON.parse(stoppedSetup.stdout).principal, 'owner:local');
+
+    // 2. Serve-first (no mcp.json or hook configs yet): recovers console plan principal, and skips newer cli_qualification_v1!
+    rmSync(join(sb.mfHome, 'config', 'mcp.json'));
+    const db = openCompatSqlite(stateDbPath, { readonly: false });
+    db.prepare(
+      'INSERT OR IGNORE INTO run_identities(run_id, project_id, milestone_id, provenance) VALUES(?,?,?,?)',
+    ).run('run-qual-1', projId, 'CLI-QUALIFICATION', JSON.stringify({ kind: 'cli_qualification', actor_ref: 'owner:qual' }));
+    db.prepare(
+      `INSERT INTO runs(run_id, project_id, snapshot_id, approval_id, resource_scope_id, maintenance_epoch, intent, wait_reason, frozen_body, created_at)
+       VALUES('run-qual-1', ?, 'snap-1', 'appr-q-1', 'scope-1', 1, 'running', NULL, ?, '2099-12-26T00:00:02.000Z')`,
+    ).run(projId, JSON.stringify({ kind: 'cli_qualification_v1', actor_ref: 'owner:qual' }));
+    db.close();
+
+    const serveFirstPlanRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(serveFirstPlanRes.exitCode, 0, serveFirstPlanRes.stdout + serveFirstPlanRes.stderr);
+    const sfBody = JSON.parse(serveFirstPlanRes.stdout);
+    assert.equal(sfBody.principal, 'standalone-owner-12345678');
+    assert.equal(sfBody.principalSource, 'existing_workspace_binding');
+    assert.ok(sfBody.notes.includes('standalone_console_hooks_require_project_meta'));
+
+    // 3. Console DB with ONLY cli_qualification_v1 (no plan rows) defaults cleanly to owner:local
+    const db2 = openCompatSqlite(stateDbPath, { readonly: false });
+    const planRunIds = db2.prepare("SELECT run_id FROM runs WHERE approval_id = 'appr-plan-standalone-r5'").all();
+    for (const r of planRunIds) {
+      db2.prepare('DELETE FROM steps WHERE run_id = ?').run(r.run_id);
+      db2.prepare('DELETE FROM bindings WHERE run_id = ?').run(r.run_id);
+      db2.prepare('DELETE FROM runs WHERE run_id = ?').run(r.run_id);
+    }
+    db2.close();
+    const qualOnlyRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(qualOnlyRes.exitCode, 0, qualOnlyRes.stdout + qualOnlyRes.stderr);
+    assert.equal(JSON.parse(qualOnlyRes.stdout).principalSource, 'default_blank_workspace');
+
+    // 4. Corrupting a plan frozen_body to '{}' still fails closed on console DB (even if mcp.json already exists)!
+    const db3 = openCompatSqlite(stateDbPath, { readonly: false });
+    approveAndStartPlan({
+      project_db: db3,
+      project_id: projId,
+      approval_id: 'appr-plan-corrupt-r5',
+      actor_ref: 'owner:alice',
+      session_ref: 'sess-r5',
+      plan: {
+        milestone_id: 'M6-CONSOLE-CORRUPT',
+        packages: [{ package_id: 'pkg-cc' }],
+        cards: [
+          {
+            card_id: 'card-cc-1',
+            package_id: 'pkg-cc',
+            allowed_paths: ['src/app.ts'],
+            initial_prompt: 'Corrupt console plan check',
+            model: 'test-model',
+            checks: [{ id: 'c1', command: 'true' }],
+          },
+        ],
+        budget_limit_units: 2,
+      },
+    });
+    db3.prepare("UPDATE runs SET frozen_body = '{}' WHERE approval_id = 'appr-plan-corrupt-r5'").run();
+    db3.close();
+    const corruptConsoleRes = runMilestoneFlowCli({
+      argv: ['setup', '--workspace', sb.workspace, '--host', 'mcp', '--bin', sb.fakeBin],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(corruptConsoleRes.exitCode, 2);
+    assert.equal(JSON.parse(corruptConsoleRes.stdout).error, 'workspace_state_unavailable');
+  } finally {
+    if (handle !== null) {
+      await handle.stop();
+    }
     sb.cleanup();
   }
 });

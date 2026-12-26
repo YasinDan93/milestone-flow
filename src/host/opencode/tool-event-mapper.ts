@@ -70,12 +70,16 @@ export function mapOpenCodeToolEvent(
   }
 
   const sessionId = parsed.sessionID ?? parsed.session_id;
-  const callId = parsed.callID ?? parsed.call_id;
-  const args = parsed.args;
+  const callId = parsed.callID ?? parsed.call_id ?? parsed.id;
+  const args = isPlainObject(parsed.args)
+    ? parsed.args
+    : isPlainObject(parsed.input)
+      ? parsed.input
+      : null;
   if (
     !isValidHostId(sessionId) ||
     !isValidHostId(callId) ||
-    !isPlainObject(args) ||
+    args === null ||
     typeof args.command !== "string" ||
     args.command.trim().length === 0
   ) {
@@ -83,26 +87,53 @@ export function mapOpenCodeToolEvent(
   }
   const command = args.command;
 
-  const metadata = isPlainObject(parsed.metadata) ? parsed.metadata : null;
+  const resultObj = isPlainObject(parsed.result) ? parsed.result : null;
+  const parsedOutputObj = isPlainObject(parsed.output) ? parsed.output : null;
+  const resultOutputObj =
+    resultObj !== null && isPlainObject(resultObj.output) ? resultObj.output : null;
+  const parsedMetadata = isPlainObject(parsed.metadata) ? parsed.metadata : null;
+  const resultMetadata =
+    resultObj !== null && isPlainObject(resultObj.metadata) ? resultObj.metadata : null;
+
+  const layers: ReadonlyArray<Record<string, unknown> | null> = [
+    parsed,
+    resultObj,
+    parsedOutputObj,
+    resultOutputObj,
+    parsedMetadata,
+    resultMetadata,
+  ];
+
+  const hasBackgroundFields = (obj: Record<string, unknown> | null): boolean =>
+    obj !== null &&
+    (obj.background === true ||
+      Object.prototype.hasOwnProperty.call(obj, "backgroundTaskId") ||
+      (Object.prototype.hasOwnProperty.call(obj, "shellID") &&
+        obj.shellID !== undefined &&
+        obj.shellID !== null &&
+        obj.shellID !== ""));
+
   if (
     args.run_in_background === true ||
     args.background === true ||
-    (metadata !== null &&
-      (metadata.background === true || Object.prototype.hasOwnProperty.call(metadata, "backgroundTaskId")))
+    layers.some((layer) => hasBackgroundFields(layer))
   ) {
     return { ok: false, reason: "background_command" };
   }
-  if (
-    parsed.interrupted === true ||
-    parsed.timedOut === true ||
-    parsed.timeout === true ||
-    parsed.aborted === true ||
-    (metadata !== null &&
-      (metadata.interrupted === true ||
-        metadata.timedOut === true ||
-        metadata.timeout === true ||
-        metadata.aborted === true))
-  ) {
+
+  const hasInterruptionFields = (obj: Record<string, unknown> | null): boolean =>
+    obj !== null &&
+    (obj.interrupted === true ||
+      obj.timedOut === true ||
+      obj.timeout === true ||
+      obj.aborted === true ||
+      (obj.signal !== undefined && obj.signal !== null && obj.signal !== "") ||
+      (obj.killed !== undefined && obj.killed !== null && obj.killed !== false && obj.killed !== "") ||
+      (typeof obj.status === "string" &&
+        (obj.status.toLowerCase() === "timeout" ||
+          obj.status.toLowerCase() === "aborted" ||
+          obj.status.toLowerCase() === "cancelled")));
+  if (layers.some((layer) => hasInterruptionFields(layer))) {
     return { ok: false, reason: "interrupted" };
   }
 
@@ -120,18 +151,33 @@ export function mapOpenCodeToolEvent(
     }
   }
 
-  const exitCandidates: readonly unknown[] = [
-    metadata?.exit,
-    metadata?.exitCode,
-    metadata?.exit_code,
-    parsed.exit,
-    parsed.exitCode,
-    parsed.exit_code,
-  ];
+  // OpenCode 2.x tool.hook("execute.after") sets status === "error" when tool execution failed/aborted
+  // rather than returning a normal shell exit code. Always fail closed on any layer.
+  if (layers.some((layer) => layer !== null && typeof layer.status === "string" && layer.status.toLowerCase() === "error")) {
+    return { ok: false, reason: "exit_code_unavailable" };
+  }
+
+  // Explicit null exit code on ANY layer (output/result/metadata/top-level) fails closed, even if
+  // another layer carries a numeric exit code.
+  const hasExplicitNullExitCode = (obj: Record<string, unknown> | null): boolean =>
+    obj !== null &&
+    ((Object.prototype.hasOwnProperty.call(obj, "exitCode") && obj.exitCode === null) ||
+      (Object.prototype.hasOwnProperty.call(obj, "exit_code") && obj.exit_code === null) ||
+      (Object.prototype.hasOwnProperty.call(obj, "exit") && obj.exit === null));
+  if (layers.some((layer) => hasExplicitNullExitCode(layer))) {
+    return { ok: false, reason: "exit_code_unavailable" };
+  }
+
+  const exitCandidates: unknown[] = [];
+  for (let i = 0; i < layers.length; i += 1) {
+    const layer = layers[i];
+    if (layer === null || layer === undefined) continue;
+    exitCandidates.push(layer.exit, layer.exitCode, layer.exit_code);
+  }
   let exitCode: number | null = null;
   for (let i = 0; i < exitCandidates.length; i += 1) {
     const rawCandidate = exitCandidates[i];
-    if (rawCandidate === undefined || rawCandidate === null) {
+    if (rawCandidate === undefined) {
       continue;
     }
     const candidate = extractStrictExitCode(rawCandidate);
@@ -147,12 +193,40 @@ export function mapOpenCodeToolEvent(
     return { ok: false, reason: "exit_code_unavailable" };
   }
 
-  let rawOutput = "";
-  if (typeof parsed.output === "string") {
-    rawOutput = parsed.output;
-  } else if (metadata !== null && typeof metadata.output === "string") {
-    rawOutput = metadata.output;
+  const textCandidates: readonly unknown[] = [
+    parsed.output,
+    resultOutputObj?.output,
+    parsedOutputObj?.output,
+    resultObj?.output,
+    parsedMetadata?.output,
+    resultMetadata?.output,
+  ];
+  let rawOutput: string | null = null;
+  for (let i = 0; i < textCandidates.length; i += 1) {
+    const cand = textCandidates[i];
+    if (typeof cand === "string") {
+      if (cand.length > 0) {
+        rawOutput = cand;
+        break;
+      }
+      if (rawOutput === null) {
+        rawOutput = cand;
+      }
+    }
   }
+  if ((rawOutput === null || rawOutput.length === 0) && resultObj !== null && Array.isArray(resultObj.content)) {
+    const parts: string[] = [];
+    for (let i = 0; i < resultObj.content.length; i += 1) {
+      const item = resultObj.content[i];
+      if (isPlainObject(item) && typeof item.text === "string" && item.text.length > 0) {
+        parts.push(item.text);
+      }
+    }
+    if (parts.length > 0) {
+      rawOutput = parts.join("\n");
+    }
+  }
+  const finalRawOutput = rawOutput ?? "";
 
   const inspected = inspectWorkspaceRuntimeReadOnly(ctx.workspace, ctx.authenticatedPrincipal);
   if (inspected.authorization === "blank") {
@@ -176,7 +250,7 @@ export function mapOpenCodeToolEvent(
       callId,
       command,
       exitCode,
-      outputExcerpt: truncateUtf8Excerpt(rawOutput),
+      outputExcerpt: truncateUtf8Excerpt(finalRawOutput),
     },
   };
 }

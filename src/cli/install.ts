@@ -28,7 +28,7 @@ import { assessCodexVersion } from "../host/codex/version-matrix.ts";
 import { loadGrokBuildHookConfig } from "../host/grokbuild/hook-entry.ts";
 import { assessGrokBuildVersion } from "../host/grokbuild/version-matrix.ts";
 import { loadOpenCodeHookConfig } from "../host/opencode/hook-entry.ts";
-import { assessOpenCodeVersion } from "../host/opencode/version-matrix.ts";
+import { assessOpenCodeVersion, isOpenCodeV2Version } from "../host/opencode/version-matrix.ts";
 import { MILESTONE_FLOW_HOME_ENV, trustedStorageRoot } from "../host/shared/storage-locator.ts";
 import {
   canonicalizeExistingOrParent,
@@ -849,7 +849,28 @@ export function runInstallMcpCommand(input: InstallMcpCommandInput): CliCommandO
         },
       },
     },
+    opencodeV2: {
+      $schema: "https://opencode.ai/config.json",
+      mcp: {
+        servers: {
+          "milestone-flow": {
+            type: "local",
+            command: mcpServerCommand,
+            ...(includeEnv ? { environment: envBlock } : {}),
+          },
+        },
+      },
+    },
   };
+  const opencodeMcpAddCommand = [
+    "opencode",
+    "mcp",
+    "add",
+    ...(includeEnv ? ["--env", `${MILESTONE_FLOW_HOME_ENV}=${mfHome}`] : []),
+    "milestone-flow",
+    "--",
+    ...mcpServerCommand,
+  ];
   const notes: string[] = [];
   if (!binExistsAsFile) {
     notes.push("binary_missing");
@@ -864,6 +885,7 @@ export function runInstallMcpCommand(input: InstallMcpCommandInput): CliCommandO
       mcpConfigPath: mcpPath,
       mcpConfigChange: mcpPlan.change,
       mcpServerCommand,
+      opencodeMcpAddCommand,
       clientConfigs,
       notes,
     });
@@ -955,6 +977,7 @@ export function runInstallMcpCommand(input: InstallMcpCommandInput): CliCommandO
     mcpConfigPath: mcpPath,
     mcpConfigChange: appliedChange,
     mcpServerCommand,
+    opencodeMcpAddCommand,
     clientConfigs,
     notes,
   });
@@ -1112,6 +1135,7 @@ export function runInstallCommand(input: InstallCommandInput): CliCommandOutput 
           binPath,
           hookConfigPath: hookCfgPath,
           mfHome: includeHomeEnv ? mfHome : null,
+          apiVersion: (isOpenCodeV2Version(hostVersion) ? 2 : 1) as 1 | 2,
         }
       : undefined;
 

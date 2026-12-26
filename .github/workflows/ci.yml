@@ -306,8 +306,13 @@ jobs:
             const statusRep = replies.find((r) => r.id === 3);
             assert.ok(statusRep && statusRep.result && Array.isArray(statusRep.result.content));
 
-            // Real Windows native thin hook install / doctor / uninstall for OpenCode & Grok Build / Cursor
-            const ocInst = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", "opencode", "--workspace", ws, "--principal", "owner:ci", "--host-version", "1.0.0", "--bin", fakeBin, "--apply"], { env, encoding: "utf8" });
+            // Real Windows native thin hook install / doctor / uninstall for OpenCode 2.6.7 & Grok Build / Cursor + setup dry-run
+            const ocSetupDry = spawnSync(process.execPath, ["src/cli/main.ts", "setup", "--workspace", ws, "--host", "opencode", "--host-version", "2.6.7", "--bin", fakeBin], { env, encoding: "utf8" });
+            assert.equal(ocSetupDry.status, 0, ocSetupDry.stderr);
+            const ocSetupJson = JSON.parse(ocSetupDry.stdout);
+            assert.equal(ocSetupJson.principal, "owner:ci");
+            assert.equal(ocSetupJson.principalSource, "existing_workspace_binding");
+            const ocInst = spawnSync(process.execPath, ["src/cli/main.ts", "install", "--host", "opencode", "--workspace", ws, "--principal", "owner:ci", "--host-version", "2.6.7", "--bin", fakeBin, "--apply"], { env, encoding: "utf8" });
             assert.equal(ocInst.status, 0, ocInst.stderr);
             assert.equal(existsSync(join(ws, ".opencode", "plugins", "milestone-flow.js")), true);
             const ocDoc = spawnSync(process.execPath, ["src/cli/main.ts", "doctor", "--host", "opencode", "--workspace", ws], { env, encoding: "utf8" });

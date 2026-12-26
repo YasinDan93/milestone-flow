@@ -14,7 +14,7 @@ import { assessCodexVersion } from "../host/codex/version-matrix.ts";
 import { loadGrokBuildHookConfig } from "../host/grokbuild/hook-entry.ts";
 import { assessGrokBuildVersion } from "../host/grokbuild/version-matrix.ts";
 import { loadOpenCodeHookConfig } from "../host/opencode/hook-entry.ts";
-import { assessOpenCodeVersion } from "../host/opencode/version-matrix.ts";
+import { assessOpenCodeVersion, isOpenCodeV2Version } from "../host/opencode/version-matrix.ts";
 import { withMilestoneFlowStorage } from "../host/shared/storage-locator.ts";
 import {
   isEqualOrWithinPhysical,
@@ -30,7 +30,7 @@ import {
   type WorkspaceAuthorizationStatus,
 } from "../host/shared/workspace-runtime.ts";
 import { inspectMilestoneFlowMcpConfig } from "../mcp/config.ts";
-import { findRegisteredHostCommand } from "./host-config.ts";
+import { findRegisteredHostCommand, hasValidOpenCodePluginStructure } from "./host-config.ts";
 import { isWorkspaceHostSubdirSafe } from "./install.ts";
 import {
   buildHookCommands,
@@ -69,6 +69,7 @@ export interface DoctorEntry {
   readonly registered: boolean;
   readonly binary: DoctorBinaryStatus;
   readonly authorization: DoctorAuthorizationStatus;
+  readonly hint?: string;
 }
 
 function compareCodeUnit(a: string, b: string): number {
@@ -227,6 +228,7 @@ function inspectSingleConfig(input: {
   // Check host config registration & binary status
   let registered = false;
   let binary: DoctorBinaryStatus = "unknown";
+  let hint: string | undefined;
   const builtMarker = buildHookCommands({
     host: input.host,
     binPath: defaultBinaryFilePath(input.mfHome, input.platform),
@@ -251,11 +253,28 @@ function inspectSingleConfig(input: {
             legacyCursor,
           });
           if (matched !== null) {
-            registered = true;
-            binary =
-              input.host === "opencode"
-                ? checkBinaryFilePath(matched, input.platform)
-                : checkBinaryStatus(matched, input.platform);
+            const openCodeApiMatches =
+              input.host !== "opencode" ||
+              hostVersion === null ||
+              hasValidOpenCodePluginStructure(rawHost, isOpenCodeV2Version(hostVersion));
+            if (openCodeApiMatches) {
+              registered = true;
+              binary =
+                input.host === "opencode"
+                  ? checkBinaryFilePath(matched, input.platform)
+                  : checkBinaryStatus(matched, input.platform);
+              if (
+                input.host === "opencode" &&
+                hostVersion !== null &&
+                !isOpenCodeV2Version(hostVersion)
+              ) {
+                hint =
+                  "OpenCode 1.x plugin registered; if you upgraded OpenCode to 2.x, re-run: milestone-flow setup --host opencode --apply";
+              }
+            } else {
+              hint =
+                "OpenCode plugin API does not match configured opencodeVersion; re-run: milestone-flow setup --host opencode --apply";
+            }
           }
         }
       } catch {
@@ -283,6 +302,7 @@ function inspectSingleConfig(input: {
     registered,
     binary,
     authorization,
+    ...(hint !== undefined ? { hint } : {}),
   };
 }
 

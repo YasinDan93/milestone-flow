@@ -51,6 +51,7 @@ import {
   canonicalizeExistingOrParent,
   inspectNonSymlinkDirPath,
   isNonEmptyAbsolutePath,
+  isValidPrincipal,
   resolveExistingPathPosixOrder,
 } from "./trusted-paths.ts";
 
@@ -1588,6 +1589,187 @@ function openZeroWriteReadOnlySqliteCopy(
   } catch {
     cleanup();
     return null;
+  }
+}
+
+export interface WorkspacePrincipalInspection {
+  readonly status: "blank" | "active" | "revoked" | "unavailable";
+  readonly principal: string | null;
+  readonly source?: "grant" | "plan" | "standalone_console_plan" | "none";
+  readonly isStandaloneConsoleDb?: boolean;
+}
+
+const NON_PLAN_RUN_KINDS = new Set<string>([
+  "cli_qualification_v1",
+  "agy_cli_qualification_v1",
+  "agy_cli_reviewer_diagnostic_v1",
+]);
+
+function isStandaloneConsoleDeliverySchema(db: Database.Database): boolean {
+  return (
+    tableExists(db, "runs") &&
+    tableExists(db, "run_identities") &&
+    tableExists(db, "definition_revisions") &&
+    tableExists(db, "promotions")
+  );
+}
+
+/** Strictly read-only, zero-side-effects inspection of an existing workspace's bound principal
+ * (from `host_workspace_grants` or latest `autonomous_delivery_plan_v1` run `approved_by_actor_ref`).
+ * Recognizes both full foundation (`project_meta`) stores and standalone console (`serve --workspace`)
+ * delivery-schema stores, while always validating `runs` integrity even when a grant exists.
+ * Never creates or writes any file in the workspace directory, including `-wal` or `-shm`. */
+export function inspectWorkspacePrincipalReadOnly(workspaceDir: string): WorkspacePrincipalInspection {
+  let realWs: string;
+  try {
+    realWs = resolveExistingPathPosixOrder(workspaceDir);
+  } catch {
+    return { status: "unavailable", principal: null };
+  }
+
+  const mfDir = join(realWs, ".milestone-flow");
+  try {
+    const dirStat = lstatSync(mfDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return { status: "unavailable", principal: null };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return { status: "blank", principal: null };
+    }
+    return { status: "unavailable", principal: null };
+  }
+
+  const dbPath = join(mfDir, "state.sqlite");
+  try {
+    const fileStat = lstatSync(dbPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size === 0) {
+      return { status: "unavailable", principal: null };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return { status: "blank", principal: null };
+    }
+    return { status: "unavailable", principal: null };
+  }
+
+  let realDbPath: string;
+  try {
+    realDbPath = resolveExistingPathPosixOrder(dbPath);
+  } catch {
+    return { status: "unavailable", principal: null };
+  }
+
+  const snap = openZeroWriteReadOnlySqliteCopy(realDbPath);
+  if (snap === null) {
+    return { status: "unavailable", principal: null };
+  }
+  const { db, cleanup } = snap;
+  try {
+    const hasProjectMeta = tableExists(db, "project_meta");
+    let projectId: string | null = null;
+    if (hasProjectMeta) {
+      const meta = db
+        .prepare("SELECT project_id FROM project_meta WHERE singleton=1")
+        .get() as { readonly project_id?: unknown } | undefined;
+      if (!meta || typeof meta.project_id !== "string" || meta.project_id.length === 0) {
+        return { status: "unavailable", principal: null };
+      }
+      projectId = meta.project_id;
+    } else if (!isStandaloneConsoleDeliverySchema(db)) {
+      return { status: "unavailable", principal: null };
+    }
+
+    let grantResult: WorkspacePrincipalInspection | null = null;
+    if (tableExists(db, "host_workspace_grants")) {
+      const grant = db
+        .prepare("SELECT principal, status FROM host_workspace_grants WHERE singleton=1 LIMIT 1")
+        .get() as { readonly principal?: unknown; readonly status?: unknown } | undefined;
+      if (grant) {
+        if (
+          !isValidPrincipal(grant.principal) ||
+          (grant.status !== "active" && grant.status !== "revoked")
+        ) {
+          return { status: "unavailable", principal: null };
+        }
+        grantResult = {
+          status: grant.status === "active" ? "active" : "revoked",
+          principal: grant.principal,
+        };
+      }
+    }
+
+    let latestPlanPrincipal: string | null = null;
+    if (tableExists(db, "runs")) {
+      const runRows = db
+        .prepare("SELECT project_id, frozen_body FROM runs ORDER BY created_at DESC, rowid DESC")
+        .all() as ReadonlyArray<{ readonly project_id?: unknown; readonly frozen_body?: unknown }>;
+      for (let i = 0; i < runRows.length; i += 1) {
+        const row = runRows[i]!;
+        if (projectId !== null && row.project_id !== projectId) {
+          return { status: "unavailable", principal: null };
+        }
+        if (typeof row.frozen_body !== "string") {
+          return { status: "unavailable", principal: null };
+        }
+        let parsedBody: unknown;
+        try {
+          parsedBody = JSON.parse(row.frozen_body);
+        } catch {
+          return { status: "unavailable", principal: null };
+        }
+        if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
+          return { status: "unavailable", principal: null };
+        }
+        const kind = (parsedBody as { readonly kind?: unknown }).kind;
+        if (typeof kind === "string" && NON_PLAN_RUN_KINDS.has(kind)) {
+          continue;
+        }
+        if (kind !== "autonomous_delivery_plan_v1") {
+          return { status: "unavailable", principal: null };
+        }
+        const plan = parsePlan(row.frozen_body);
+        if (plan === null || !isValidPrincipal(plan.approved_by_actor_ref)) {
+          return { status: "unavailable", principal: null };
+        }
+        if (latestPlanPrincipal === null) {
+          latestPlanPrincipal = plan.approved_by_actor_ref;
+        }
+      }
+    }
+
+    if (grantResult !== null) {
+      return {
+        ...grantResult,
+        source: "grant",
+        isStandaloneConsoleDb: !hasProjectMeta,
+      };
+    }
+    if (latestPlanPrincipal !== null) {
+      return {
+        status: "active",
+        principal: latestPlanPrincipal,
+        source: hasProjectMeta ? "plan" : "standalone_console_plan",
+        isStandaloneConsoleDb: !hasProjectMeta,
+      };
+    }
+    return {
+      status: "blank",
+      principal: null,
+      source: "none",
+      isStandaloneConsoleDb: !hasProjectMeta,
+    };
+  } catch {
+    return { status: "unavailable", principal: null };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors.
+    }
+    cleanup();
   }
 }
 
