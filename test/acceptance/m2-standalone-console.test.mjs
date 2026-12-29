@@ -577,6 +577,10 @@ test('CONS-04: zero-argv browser launcher never puts #pair= in process arguments
       const appJs = await srv.app.inject({ method: 'GET', url: '/assets/app.js', headers: { host: expectedHost } });
       assert.equal(appJs.statusCode, 200);
       assert.ok(appJs.body.includes("addEventListener('hashchange'"));
+      assert.ok(appJs.body.includes('pairWithCode(code, { fromHash: true })'));
+      assert.ok(appJs.body.includes('tryResumeSession({ preserveViewIfPaired: wasPaired })'));
+      assert.ok(appJs.body.includes("const hostOrder = ['codex', 'claude', 'agy', 'opencode', 'grokbuild'];"));
+      assert.ok(appJs.body.includes("const familyOrder = ['agy', 'codex', 'claude', 'opencode', 'grok'];"));
     } finally {
       await srv.stop();
     }

@@ -9,6 +9,8 @@ import {
   createCliReviewerAdapter,
   listCliReviewerDialects,
 } from '../adapters/reviewers/cli-reviewer-adapter.ts';
+import { createCliWorkerAdapter } from '../adapters/workers/cli-worker-adapter.ts';
+import { listCliWorkerDialects } from '../adapters/workers/cli-worker-dialects.ts';
 import {
   AdapterDirectory,
   type AdapterEnvironmentProbe,
@@ -77,6 +79,17 @@ export function createDefaultAdapterDirectory(qualificationRoot?: string): Adapt
       ...(qualificationRoot ? { qualification_root: qualificationRoot } : {}),
     }),
   );
+  // Register first-party declarative CLI workers (`claude-cli`, `grok-cli`, `opencode-cli`)
+  // so all 5 primary hosts can run isolated coding attempts end-to-end.
+  for (const workerDialect of listCliWorkerDialects()) {
+    dir.registerWorker(
+      createCliWorkerAdapter({
+        adapter_id: workerDialect.default_adapter_id,
+        display_name: workerDialect.display_name,
+        dialect: workerDialect,
+      }),
+    );
+  }
   dir.registerReviewer(
     createCliReviewerAdapter({
       adapter_id: 'codex-cli-reviewer',

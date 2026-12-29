@@ -16,7 +16,7 @@ import {
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, posix, win32 } from "node:path";
 import {
   parseAgyAutonomousVersion,
   parseClaudeAutonomousVersion,
@@ -363,8 +363,9 @@ function isShebangInterpreterSafe(
         null
       );
     }
+    const pathJoin = platform === "win32" ? win32.join : posix.join;
     for (let d = 0; d < sanitizedPathDirs.length; d += 1) {
-      const candidate = join(sanitizedPathDirs[d]!, targetProg);
+      const candidate = pathJoin(sanitizedPathDirs[d]!, targetProg);
       try {
         lstatSync(candidate);
       } catch {
@@ -380,6 +381,127 @@ function isShebangInterpreterSafe(
   return true;
 }
 
+/** Pure target-platform list of known installation paths for a host CLI (zero filesystem I/O, zero regex). */
+export function knownHostExecutableCandidates(
+  host: SupportedHost,
+  env: Readonly<Record<string, string | undefined>>,
+  platform: string,
+): readonly { readonly path: string; readonly source: "known_location" | "app_bundle" }[] {
+  const pathJoin = platform === "win32" ? win32.join : posix.join;
+  const userHome = resolveUserHome(env);
+  const knownLocations: Array<{ readonly path: string; readonly source: "known_location" | "app_bundle" }> = [];
+  if (host === "opencode") {
+    knownLocations.push(
+      { path: pathJoin(userHome, ".opencode", "bin", platform === "win32" ? "opencode.exe" : "opencode"), source: "known_location" },
+      { path: pathJoin(userHome, ".local", "bin", platform === "win32" ? "opencode.exe" : "opencode"), source: "known_location" },
+    );
+    if (platform === "win32") {
+      const localAppData = lookupEnvCI(env, "localappdata");
+      if (localAppData !== null) {
+        knownLocations.push(
+          { path: pathJoin(localAppData, "Programs", "OpenCode", "resources", "opencode-cli.exe"), source: "app_bundle" },
+          { path: pathJoin(localAppData, "OpenCode", "resources", "opencode-cli.exe"), source: "app_bundle" },
+          { path: pathJoin(localAppData, "OpenCode", "opencode.exe"), source: "known_location" },
+        );
+      }
+      const programFiles = lookupEnvCI(env, "programfiles");
+      if (programFiles !== null) {
+        knownLocations.push(
+          { path: pathJoin(programFiles, "OpenCode", "resources", "opencode-cli.exe"), source: "app_bundle" },
+          { path: pathJoin(programFiles, "OpenCode", "opencode-cli.exe"), source: "app_bundle" },
+        );
+      }
+      const appData = lookupEnvCI(env, "appdata");
+      if (appData !== null) {
+        knownLocations.push({ path: pathJoin(appData, "npm", "opencode.cmd"), source: "known_location" });
+      }
+    } else {
+      knownLocations.push(
+        { path: "/opt/homebrew/bin/opencode", source: "known_location" },
+        { path: "/usr/local/bin/opencode", source: "known_location" },
+      );
+      if (platform === "darwin") {
+        knownLocations.push({ path: MACOS_OPENCODE_APP_CLI, source: "app_bundle" });
+      } else {
+        knownLocations.push(
+          { path: "/usr/bin/opencode", source: "known_location" },
+          { path: "/opt/OpenCode/resources/opencode-cli", source: "app_bundle" },
+          { path: "/opt/opencode/opencode", source: "known_location" },
+        );
+      }
+    }
+  } else if (host === "claude-code") {
+    knownLocations.push({
+      path: pathJoin(userHome, ".local", "bin", platform === "win32" ? "claude.exe" : "claude"),
+      source: "known_location",
+    });
+    if (platform === "win32") {
+      const appData = lookupEnvCI(env, "appdata");
+      if (appData !== null) {
+        knownLocations.push({ path: pathJoin(appData, "npm", "claude.cmd"), source: "known_location" });
+      }
+      const localAppData = lookupEnvCI(env, "localappdata");
+      if (localAppData !== null) {
+        knownLocations.push(
+          { path: pathJoin(localAppData, "Programs", "Claude", "claude.exe"), source: "known_location" },
+          { path: pathJoin(localAppData, "Claude", "claude.exe"), source: "known_location" },
+        );
+      }
+    } else {
+      knownLocations.push(
+        { path: "/opt/homebrew/bin/claude", source: "known_location" },
+        { path: "/usr/local/bin/claude", source: "known_location" },
+      );
+    }
+  } else if (host === "codex") {
+    knownLocations.push({
+      path: pathJoin(userHome, ".local", "bin", platform === "win32" ? "codex.exe" : "codex"),
+      source: "known_location",
+    });
+    if (platform !== "win32") {
+      knownLocations.push(
+        { path: "/opt/homebrew/bin/codex", source: "known_location" },
+        { path: "/usr/local/bin/codex", source: "known_location" },
+      );
+    }
+  } else if (host === "grokbuild") {
+    knownLocations.push({
+      path: pathJoin(userHome, ".grok", "bin", platform === "win32" ? "grok.exe" : "grok"),
+      source: "known_location",
+    });
+    if (platform === "win32") {
+      const appData = lookupEnvCI(env, "appdata");
+      if (appData !== null) {
+        knownLocations.push({ path: pathJoin(appData, "npm", "grok.cmd"), source: "known_location" });
+      }
+      const localAppData = lookupEnvCI(env, "localappdata");
+      if (localAppData !== null) {
+        knownLocations.push(
+          { path: pathJoin(localAppData, "Programs", "Grok", "grok.exe"), source: "known_location" },
+          { path: pathJoin(localAppData, "Grok", "grok.exe"), source: "known_location" },
+        );
+      }
+    } else {
+      knownLocations.push(
+        { path: "/opt/homebrew/bin/grok", source: "known_location" },
+        { path: "/usr/local/bin/grok", source: "known_location" },
+      );
+    }
+  } else if (host === "agy") {
+    knownLocations.push({
+      path: pathJoin(userHome, ".local", "bin", platform === "win32" ? "agy.exe" : "agy"),
+      source: "known_location",
+    });
+    if (platform !== "win32") {
+      knownLocations.push(
+        { path: "/opt/homebrew/bin/agy", source: "known_location" },
+        { path: "/usr/local/bin/agy", source: "known_location" },
+      );
+    }
+  }
+  return knownLocations;
+}
+
 function resolveHostExecutable(
   host: SupportedHost,
   realWorkspace: string,
@@ -388,11 +510,12 @@ function resolveHostExecutable(
   platform: string,
   sanitizedPathDirs: readonly string[],
 ): ResolvedCandidate | null {
+  const pathJoin = platform === "win32" ? win32.join : posix.join;
   const names = binaryNamesForHost(host, platform);
   for (let d = 0; d < sanitizedPathDirs.length; d += 1) {
     const dir = sanitizedPathDirs[d]!;
     for (let n = 0; n < names.length; n += 1) {
-      const candidatePath = join(dir, names[n]!);
+      const candidatePath = pathJoin(dir, names[n]!);
       const resolved = isExecutableFileOutsideWorkspace(
         candidatePath,
         realWorkspace,
@@ -408,67 +531,7 @@ function resolveHostExecutable(
     }
   }
 
-  const userHome = resolveUserHome(env);
-  const knownLocations: Array<{ readonly path: string; readonly source: "known_location" | "app_bundle" }> = [];
-  if (host === "opencode") {
-    knownLocations.push(
-      { path: join(userHome, ".opencode", "bin", platform === "win32" ? "opencode.exe" : "opencode"), source: "known_location" },
-      { path: join(userHome, ".local", "bin", platform === "win32" ? "opencode.exe" : "opencode"), source: "known_location" },
-    );
-    if (platform !== "win32") {
-      knownLocations.push(
-        { path: "/opt/homebrew/bin/opencode", source: "known_location" },
-        { path: "/usr/local/bin/opencode", source: "known_location" },
-      );
-    }
-    if (platform === "darwin") {
-      knownLocations.push({ path: MACOS_OPENCODE_APP_CLI, source: "app_bundle" });
-    }
-  } else if (host === "claude-code") {
-    knownLocations.push({
-      path: join(userHome, ".local", "bin", platform === "win32" ? "claude.exe" : "claude"),
-      source: "known_location",
-    });
-    if (platform !== "win32") {
-      knownLocations.push(
-        { path: "/opt/homebrew/bin/claude", source: "known_location" },
-        { path: "/usr/local/bin/claude", source: "known_location" },
-      );
-    }
-  } else if (host === "codex") {
-    knownLocations.push({
-      path: join(userHome, ".local", "bin", platform === "win32" ? "codex.exe" : "codex"),
-      source: "known_location",
-    });
-    if (platform !== "win32") {
-      knownLocations.push(
-        { path: "/opt/homebrew/bin/codex", source: "known_location" },
-        { path: "/usr/local/bin/codex", source: "known_location" },
-      );
-    }
-  } else if (host === "grokbuild") {
-    knownLocations.push({
-      path: join(userHome, ".grok", "bin", platform === "win32" ? "grok.exe" : "grok"),
-      source: "known_location",
-    });
-    if (platform !== "win32") {
-      knownLocations.push(
-        { path: "/opt/homebrew/bin/grok", source: "known_location" },
-        { path: "/usr/local/bin/grok", source: "known_location" },
-      );
-    }
-  } else if (host === "agy") {
-    knownLocations.push({
-      path: join(userHome, ".local", "bin", platform === "win32" ? "agy.exe" : "agy"),
-      source: "known_location",
-    });
-    if (platform !== "win32") {
-      knownLocations.push(
-        { path: "/opt/homebrew/bin/agy", source: "known_location" },
-        { path: "/usr/local/bin/agy", source: "known_location" },
-      );
-    }
-  }
+  const knownLocations = knownHostExecutableCandidates(host, env, platform);
 
   for (let i = 0; i < knownLocations.length; i += 1) {
     const entry = knownLocations[i]!;

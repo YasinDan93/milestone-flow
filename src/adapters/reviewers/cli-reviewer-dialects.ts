@@ -17,6 +17,12 @@ import {
   type AutonomousVersionAssessment,
 } from '../autonomous-version-matrix.ts';
 import { resolveWindowsSystem32Exe } from '../codex/codex-worker-parsing.ts';
+import {
+  claudeExtraSearchPaths,
+  grokExtraSearchPaths,
+  hasHelpOptionToken,
+  opencodeExtraSearchPaths,
+} from '../workers/cli-worker-dialects.ts';
 
 export type CliDialectUsageMode = 'anthropic_distinct' | 'inclusive_input' | 'plain_none';
 export type CliDialectPromptDelivery = 'stdin' | 'prompt_file';
@@ -33,6 +39,7 @@ export interface CliDialectEnvContext {
   readonly overlay_config_path: string | null;
   readonly observed_version_line?: string | null;
   readonly help_output?: string | null;
+  readonly probe_only?: boolean;
 }
 
 export interface CliDialectLaunchContext {
@@ -347,7 +354,7 @@ export function parseToollessStreamJsonOutput(
 
   return {
     ok: true,
-    output_text: terminal.result.trim(),
+    output_text: terminal.result,
     usage: extractStreamUsage(terminal.usage, usageMode),
     native_session_id: nativeSessionId,
     native_turn_id: nativeTurnId,
@@ -733,8 +740,8 @@ export function parseOpenCodeToollessJsonOutput(rawStdout: string): CliDialectPa
     };
   }
 
-  const combined = textChunks.join('').trim();
-  if (!combined) {
+  const combined = textChunks.join('');
+  if (!combined.trim()) {
     return {
       ok: false,
       output_text: '',
@@ -888,7 +895,7 @@ export function discoverDialectCliSurface(
 
   const helpRes = execOffline(dialect.help_argv);
   const helpOutput = helpRes.output;
-  const missingTokens = dialect.required_help_tokens.filter((tok) => !helpOutput.includes(tok));
+  const missingTokens = dialect.required_help_tokens.filter((tok) => !hasHelpOptionToken(helpOutput, tok));
   const versionAssessment = dialect.assess_version ? dialect.assess_version(versionLine) : null;
   const versionOk = versionAssessment ? versionAssessment.status === 'supported' : versionLine !== null;
   const surfaceOk = Boolean(versionLine && versionOk && helpRes.ok && missingTokens.length === 0);
@@ -926,7 +933,7 @@ export const CLAUDE_REVIEWER_DIALECT: CliReviewerDialect = {
     { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', label_zh: 'Claude Sonnet 5.5' },
   ],
   binary_names: ['claude'],
-  extra_search_paths: () => [join(homedir(), '.local', 'bin', 'claude')],
+  extra_search_paths: () => claudeExtraSearchPaths(),
   version_argv: ['--version'],
   help_argv: ['--help'],
   required_help_tokens: [
@@ -976,7 +983,7 @@ export const CLAUDE_REVIEWER_DIALECT: CliReviewerDialect = {
       '--session-id',
       ctx.session_id,
     ];
-    if (ctx.help_output.includes('--max-turns')) {
+    if (hasHelpOptionToken(ctx.help_output, '--max-turns')) {
       argv.push('--max-turns', '1');
     }
     const model = packet.model ?? ctx.default_model;
@@ -1023,11 +1030,7 @@ export const GROK_REVIEWER_DIALECT: CliReviewerDialect = {
     { id: 'grok-4.7', label: 'Grok 4.7', label_zh: 'Grok 4.7（跨家族独立外审）' },
   ],
   binary_names: ['grok'],
-  extra_search_paths: () => [
-    join(homedir(), '.grok', 'bin', 'grok'),
-    '/opt/homebrew/bin/grok',
-    '/usr/local/bin/grok',
-  ],
+  extra_search_paths: () => grokExtraSearchPaths(),
   version_argv: ['version'],
   fallback_version_argv: ['--version'],
   help_argv: ['--help'],
@@ -1075,7 +1078,7 @@ export const GROK_REVIEWER_DIALECT: CliReviewerDialect = {
       throw new ProtocolError('INVALID_ARGUMENT', 'Grok reviewer dialect requires a materialized prompt_file_path.');
     }
     const argv: string[] = [];
-    if (ctx.help_output.includes('--no-auto-update')) {
+    if (hasHelpOptionToken(ctx.help_output, '--no-auto-update')) {
       argv.push('--no-auto-update');
     }
     argv.push(
@@ -1123,14 +1126,8 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
     { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）' },
     { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）' },
   ],
-  binary_names: ['opencode'],
-  extra_search_paths: () => [
-    join(homedir(), '.opencode', 'bin', 'opencode'),
-    join(homedir(), '.local', 'bin', 'opencode'),
-    '/opt/homebrew/bin/opencode',
-    '/usr/local/bin/opencode',
-    ...(process.platform === 'darwin' ? ['/Applications/OpenCode.app/Contents/Resources/opencode-cli'] : []),
-  ],
+  binary_names: ['opencode', 'opencode-cli'],
+  extra_search_paths: () => opencodeExtraSearchPaths(),
   version_argv: ['--version'],
   help_argv: ['run', '--help'],
   required_help_tokens: ['--format', '--model'],
@@ -1143,7 +1140,7 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
     const parsedVer = ctx.observed_version_line ? parseOpenCodeAutonomousVersion(ctx.observed_version_line) : null;
     const isV2 =
       (parsedVer !== null && parsedVer.major >= 2) ||
-      (typeof ctx.help_output === 'string' && ctx.help_output.includes('--standalone'));
+      (typeof ctx.help_output === 'string' && hasHelpOptionToken(ctx.help_output, '--standalone'));
     const out: NodeJS.ProcessEnv = {
       ...ctx.base_env,
       OPENCODE_CONFIG_PROJECT_DISABLE: '1',
@@ -1205,6 +1202,17 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
       mkdirSync(xdgConfigDir, { recursive: true, mode: 0o700 });
       out.OPENCODE_CONFIG_DIR = ocConfigDir;
       out.XDG_CONFIG_HOME = xdgConfigDir;
+      if (ctx.probe_only) {
+        const xdgDataDir = join(ctx.scratch_dir, 'xdg-data');
+        const xdgCacheDir = join(ctx.scratch_dir, 'xdg-cache');
+        const xdgStateDir = join(ctx.scratch_dir, 'xdg-state');
+        mkdirSync(xdgDataDir, { recursive: true, mode: 0o700 });
+        mkdirSync(xdgCacheDir, { recursive: true, mode: 0o700 });
+        mkdirSync(xdgStateDir, { recursive: true, mode: 0o700 });
+        out.XDG_DATA_HOME = xdgDataDir;
+        out.XDG_CACHE_HOME = xdgCacheDir;
+        out.XDG_STATE_HOME = xdgStateDir;
+      }
     } else {
       delete out.OPENCODE_CONFIG_DIR;
       delete out.XDG_CONFIG_HOME;
@@ -1213,15 +1221,16 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
   },
   build_argv: (packet, ctx) => {
     const argv: string[] = ['run', '--format', 'json'];
-    if (ctx.help_output.includes('--standalone')) {
+    if (hasHelpOptionToken(ctx.help_output, '--standalone')) {
       argv.push('--standalone');
     }
-    if (ctx.help_output.includes('--archived')) {
+    if (hasHelpOptionToken(ctx.help_output, '--archived')) {
       argv.push('--archived');
     }
     const model = packet.model ?? ctx.default_model;
     const hasInlineVariantSyntax =
-      !ctx.help_output.includes('--variant') && ctx.help_output.includes('provider/model#variant');
+      !hasHelpOptionToken(ctx.help_output, '--variant') &&
+      hasHelpOptionToken(ctx.help_output, 'provider/model#variant');
     if (model && model !== 'default' && model !== 'auto') {
       const effectiveModel =
         packet.reasoning_effort && hasInlineVariantSyntax && !model.includes('#')
@@ -1229,7 +1238,7 @@ export const OPENCODE_REVIEWER_DIALECT: CliReviewerDialect = {
           : model;
       argv.push('--model', effectiveModel);
     }
-    if (packet.reasoning_effort && ctx.help_output.includes('--variant')) {
+    if (packet.reasoning_effort && hasHelpOptionToken(ctx.help_output, '--variant')) {
       argv.push('--variant', packet.reasoning_effort);
     }
     return argv;

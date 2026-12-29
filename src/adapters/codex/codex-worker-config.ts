@@ -18,7 +18,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
+import { isAbsoluteCrossOsPath } from '../reviewers/codex-reviewer-sandbox.ts';
 import {
   requireSupportedCapability,
   validateAdapterManifest,
@@ -225,13 +226,22 @@ function extractInlineMcpKeys(body: string, names: Set<string>): void {
 }
 
 /** Validate a workspace directory before handing it to an external CLI worker.
- * Rejects missing paths, symlinks, non-canonical paths, `/`, `$HOME`, and optionally enforces
- * containment within an authorized service-owned workspaces root. */
-export function assertSafeWorkspaceDir(workspaceDir: string, allowedRoot?: string): string {
-  if (!workspaceDir || !workspaceDir.startsWith('/')) {
+ * Rejects missing paths, symlinks, non-canonical paths, filesystem roots (`/`, `C:\`, `\\server\share\`),
+ * `$HOME`, and optionally enforces containment within an authorized service-owned workspaces root. */
+export function assertSafeWorkspaceDir(
+  workspaceDir: string,
+  allowedRoot?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (
+    !workspaceDir ||
+    /[\x00-\x1f\x7f]/.test(workspaceDir) ||
+    !isAbsoluteCrossOsPath(workspaceDir, platform)
+  ) {
     throw new ProtocolError('INVALID_ARGUMENT', 'Worker workspace_dir must be an absolute path.');
   }
-  const normalized = resolve(workspaceDir);
+  const pathImpl = platform === 'win32' ? win32 : posix;
+  const normalized = pathImpl.resolve(workspaceDir);
   let lst: ReturnType<typeof lstatSync>;
   try {
     lst = lstatSync(normalized);
@@ -245,18 +255,23 @@ export function assertSafeWorkspaceDir(workspaceDir: string, allowedRoot?: strin
     throw new ProtocolError('INVALID_ARGUMENT', 'Worker workspace_dir must be a directory.');
   }
   const real = realpathSync(normalized);
-  if (real !== normalized) {
+  const pathsEqual = (a: string, b: string): boolean =>
+    platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (!pathsEqual(real, normalized)) {
     throw new ProtocolError('FORBIDDEN', 'Worker workspace_dir must be a canonical path without symlink components.');
   }
   const resolvedHome = (() => {
-    try { return realpathSync(homedir()); } catch { return resolve(homedir()); }
+    try { return realpathSync(homedir()); } catch { return pathImpl.resolve(homedir()); }
   })();
-  if (real === '/' || real === resolvedHome) {
+  if (real === '/' || pathImpl.dirname(real) === real || pathsEqual(real, resolvedHome)) {
     throw new ProtocolError('FORBIDDEN', 'Refusing to run worker directly in filesystem root or user home directory.');
   }
   if (allowedRoot) {
     const allowedReal = realpathSync(allowedRoot);
-    if (!real.startsWith(allowedReal + sep)) {
+    const cmpReal = platform === 'win32' ? real.toLowerCase() : real;
+    const cmpAllowed = platform === 'win32' ? allowedReal.toLowerCase() : allowedReal;
+    const rel = pathImpl.relative(cmpAllowed, cmpReal);
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel)) {
       throw new ProtocolError('FORBIDDEN', 'Worker workspace_dir must reside inside the authorized workspaces root.');
     }
   }

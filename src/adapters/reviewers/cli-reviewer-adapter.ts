@@ -230,6 +230,81 @@ function parseOptionalLocalizedVerdict(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** Strictly O(N) zero-regex fail-closed scan: detects any unescaped JSON `"outcome": "changes_required"` pair
+ * (including arbitrary JSON whitespace or `\uXXXX` Unicode escapes) anywhere in `text`, independent of Markdown
+ * fences. Prevents any malformed/non-standard fence from silently turning a `changes_required` review into `pass`. */
+function containsConflictingChangesRequiredOutcome(text: string): boolean {
+  const n = text.length;
+  const MAX_KEY_LIT = 64;
+  const MAX_VAL_LIT = 128;
+
+  const parseBoundedJsonStringAt = (start: number, maxLitLen: number): { value: string; end: number } | null => {
+    if (start >= n || text.charCodeAt(start) !== 34) return null; // '"'
+    const limit = Math.min(n, start + maxLitLen);
+    let escaped = false;
+    let hasBackslash = false;
+    for (let i = start + 1; i < limit; i += 1) {
+      const c = text.charCodeAt(i);
+      if (escaped) {
+        escaped = false;
+      } else if (c === 92) { // '\\'
+        escaped = true;
+        hasBackslash = true;
+      } else if (c === 34) { // '"'
+        if (!hasBackslash) {
+          return { value: text.slice(start + 1, i), end: i + 1 };
+        }
+        try {
+          const parsed = JSON.parse(text.slice(start, i + 1));
+          if (typeof parsed === 'string') return { value: parsed, end: i + 1 };
+        } catch {
+          return null;
+        }
+        return null;
+      }
+    }
+    return null;
+  };
+
+  let pos = 0;
+  while (pos < n) {
+    const q = text.indexOf('"', pos);
+    if (q < 0) break;
+    const nextCh = q + 1 < n ? text.charCodeAt(q + 1) : 0;
+    if (nextCh !== 111 && nextCh !== 92) { // 'o' or '\\' (for \u006f)
+      pos = q + 1;
+      continue;
+    }
+    const key = parseBoundedJsonStringAt(q, MAX_KEY_LIT);
+    if (!key || key.value !== 'outcome') {
+      pos = q + 1;
+      continue;
+    }
+    let p = key.end;
+    while (p < n) {
+      const c = text.charCodeAt(p);
+      if (c === 32 || c === 9 || c === 13 || c === 10) p += 1;
+      else break;
+    }
+    if (p >= n || text.charCodeAt(p) !== 58) { // ':'
+      pos = p;
+      continue;
+    }
+    p += 1;
+    while (p < n) {
+      const c = text.charCodeAt(p);
+      if (c === 32 || c === 9 || c === 13 || c === 10) p += 1;
+      else break;
+    }
+    const val = parseBoundedJsonStringAt(p, MAX_VAL_LIT);
+    if (val && val.value === 'changes_required') {
+      return true;
+    }
+    pos = p;
+  }
+  return false;
+}
+
 /** Strictly parse a structured JSON review verdict. Any missing required field (outcome,
  * fault_classification, summary, findings) or invalid finding entry returns `invalid_output` —
  * NEVER synthesizes defaults or passes malformed verdicts! */
@@ -277,6 +352,11 @@ export function parseStructuredReviewVerdict(
   let outcome: 'pass' | 'changes_required' = rawOutcome;
   if (outcome === 'pass' && findings.some((f) => f.severity === 'critical' || f.severity === 'important')) {
     outcome = 'changes_required';
+  }
+  if (outcome === 'pass' && containsConflictingChangesRequiredOutcome(outputText)) {
+    return invalidVerdict(
+      'Conflicting changes_required outcome detected in reviewer output while extracted verdict was pass.',
+    );
   }
 
   return {
@@ -453,6 +533,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
               base_env: env,
               scratch_dir: probeScratchDir,
               overlay_config_path: null,
+              probe_only: true,
             });
             const surfaceCwd = activeDialect.spawn_cwd_mode === 'scratch' ? probeScratchDir : effectiveProbeWorkspace;
             surface = discoverDialectCliSurface(
@@ -638,6 +719,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
             base_env: env,
             scratch_dir: scratchDir,
             overlay_config_path: overlayPath,
+            probe_only: true,
           });
           const spawnCwd = activeDialect.spawn_cwd_mode === 'scratch' ? scratchDir : safeWorkspace;
           const surface = discoverDialectCliSurface(
@@ -1289,8 +1371,46 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
         }
 
         const parsed = options.preset === 'codex'
-          ? parseCodexJsonlStream(rawStdout)
-          : { outputText: rawStdout.trim(), usage: null as ObservedUsage | null, nativeSessionId: null as string | null, nativeTurnId: null as string | null };
+          ? parseCodexJsonlStream(rawStdout, { expectedWorkspaceDir: safeWorkspace, readOnly: true })
+          : {
+              outputText: rawStdout.trim() ? rawStdout : '',
+              usage: null as ObservedUsage | null,
+              nativeSessionId: null as string | null,
+              nativeTurnId: null as string | null,
+              safetyViolations: [] as string[],
+            };
+
+        const isolationEvidence = {
+          mode: options.preset === 'codex' ? 'isolated_ephemeral_codex_cli_process' : 'isolated_cli_process',
+          ephemeral: true,
+          readonly_sandbox: true,
+          process_pid: child.pid ?? null,
+          executable: exe,
+          ...(effectiveDeniedReads.length > 0
+            ? {
+                read_deny_sandbox_applied: readDenySandboxApplied,
+                ...(readDenyMechanism ? { read_deny_mechanism: readDenyMechanism } : {}),
+              }
+            : {}),
+        };
+
+        if (parsed.safetyViolations.length > 0) {
+          return {
+            review_id: packet.review_id,
+            adapter_id: manifest.adapter_id,
+            outcome: 'unavailable',
+            fault_classification: 'environment_fault',
+            summary: `Safety violation: codex reviewer emitted restricted event (${parsed.safetyViolations.join(', ')}); verdict rejected fail-closed.`,
+            findings: [],
+            raw_output_excerpt: rawStdout.slice(0, 4096),
+            usage: parsed.usage,
+            duration_ms: durationMs,
+            observed_cli_version: observedVersion,
+            native_session_id: parsed.nativeSessionId ?? null,
+            native_turn_id: parsed.nativeTurnId ?? null,
+            isolation_evidence: isolationEvidence,
+          };
+        }
 
         const verdict = parseStructuredReviewVerdict(
           packet.review_id,
@@ -1304,19 +1424,7 @@ export function createCliReviewerAdapter(options: CliReviewerAdapterOptions): Re
           ...verdict,
           native_session_id: parsed.nativeSessionId ?? null,
           native_turn_id: parsed.nativeTurnId ?? null,
-          isolation_evidence: {
-            mode: options.preset === 'codex' ? 'isolated_ephemeral_codex_cli_process' : 'isolated_cli_process',
-            ephemeral: true,
-            readonly_sandbox: true,
-            process_pid: child.pid ?? null,
-            executable: exe,
-            ...(effectiveDeniedReads.length > 0
-              ? {
-                  read_deny_sandbox_applied: readDenySandboxApplied,
-                  ...(readDenyMechanism ? { read_deny_mechanism: readDenyMechanism } : {}),
-                }
-              : {}),
-          },
+          isolation_evidence: isolationEvidence,
         };
       } finally {
         cleanupSandbox?.();

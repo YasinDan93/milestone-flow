@@ -983,7 +983,9 @@ const WEB_UI_JS = `
     \`;
   }
 
-  async function pairWithCode(code) {
+  async function pairWithCode(code, opts) {
+    const fromHash = Boolean(opts && opts.fromHash);
+    const wasPaired = Boolean(state.paired);
     state.pairError = null;
     state.pairNotice = null;
     state.logoutError = null;
@@ -1014,6 +1016,10 @@ const WEB_UI_JS = `
       state.selectedProjectId = null;
       await loadBootstrap();
     } catch (err) {
+      if (fromHash) {
+        const resumed = await tryResumeSession({ preserveViewIfPaired: wasPaired });
+        if (resumed) return;
+      }
       state.paired = false;
       state.pairError = t('ui.pair.invalid');
       render();
@@ -1043,21 +1049,28 @@ const WEB_UI_JS = `
     return true;
   }
 
-  async function tryResumeSession() {
+  async function tryResumeSession(opts) {
+    const preserveViewIfPaired = Boolean(opts && opts.preserveViewIfPaired);
     try {
-      const savedKey = readSavedOriginKey();
-      if (!savedKey) return;
+      const savedKey = readSavedOriginKey() || session.originKey;
+      if (!savedKey && !session.bearerToken) return false;
       const ok = await refreshCurrentSessionMeta();
-      if (!ok) return;
+      if (!ok) return false;
       state.paired = true;
       state.pairError = null;
       state.pairNotice = null;
       state.logoutError = null;
-      state.activeTab = 'home';
-      state.selectedProjectId = null;
-      await loadBootstrap();
+      if (!preserveViewIfPaired) {
+        state.activeTab = 'home';
+        state.selectedProjectId = null;
+        await loadBootstrap();
+      } else {
+        render();
+      }
+      return true;
     } catch (_) {
       // No active port-bound browser session; remain on pairing gate.
+      return false;
     }
   }
 
@@ -1370,7 +1383,9 @@ const WEB_UI_JS = `
       { adapter_id: 'claude-cli-reviewer', family: 'claude', role_kind: 'reviewer', label: 'Claude Code Reviewer', label_zh: 'Claude Code 审核器', default_model: 'claude-sonnet-5-5', default_efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'claude-fable-5-2', label: 'Claude Fable 5.2', label_zh: 'Claude Fable 5.2' }, { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', label_zh: 'Claude Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', label_zh: 'Claude Sonnet 5.5' }] },
       { adapter_id: 'agy-cli', family: 'agy', role_kind: 'worker', label: 'Antigravity (AGY) CLI', label_zh: 'Antigravity (AGY) CLI', default_model: 'gemini-4-neon-medium', default_efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', label_zh: 'Gemini 4 Neon (XHigh)' }, { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', label_zh: 'Gemini 4 Neon (High)' }, { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', label_zh: 'Gemini 4 Neon (Medium)' }, { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', label_zh: 'Gemini 4 Neon (Low)' }] },
       { adapter_id: 'agy-reviewer', family: 'agy', role_kind: 'reviewer', label: 'Antigravity (AGY) Reviewer', label_zh: 'Antigravity (AGY) 审核器', default_model: 'gemini-4-neon-medium', default_efforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], models: [{ id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', label_zh: 'Gemini 4 Neon (XHigh)' }, { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', label_zh: 'Gemini 4 Neon (High)' }, { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', label_zh: 'Gemini 4 Neon (Medium)' }, { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', label_zh: 'Gemini 4 Neon (Low)' }] },
+      { adapter_id: 'grok-cli', family: 'grok', role_kind: 'worker', label: 'Grok Build (Grok) CLI', label_zh: 'Grok Build (Grok) CLI', default_model: 'grok-4.7', default_efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'grok-4.7', label: 'Grok 4.7', label_zh: 'Grok 4.7' }, { id: 'grok-4.6', label: 'Grok 4.6', label_zh: 'Grok 4.6' }, { id: 'grok-4.5', label: 'Grok 4.5', label_zh: 'Grok 4.5' }] },
       { adapter_id: 'grok-cli-reviewer', family: 'grok', role_kind: 'reviewer', label: 'Grok CLI Reviewer', label_zh: 'Grok CLI 审核器', default_model: 'grok-4.7', default_efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'grok-4.7', label: 'Grok 4.7', label_zh: 'Grok 4.7' }, { id: 'grok-4.6', label: 'Grok 4.6', label_zh: 'Grok 4.6' }, { id: 'grok-4.5', label: 'Grok 4.5', label_zh: 'Grok 4.5' }] },
+      { adapter_id: 'opencode-cli', family: 'opencode', role_kind: 'worker', label: 'OpenCode CLI', label_zh: 'OpenCode CLI', default_model: 'anthropic/claude-sonnet-4-6', default_efforts: ['low', 'medium', 'high'], models: [{ id: 'anthropic/claude-sonnet-4-6', label: 'Anthropic Claude Sonnet 4.6 (via OpenCode)', label_zh: 'Anthropic Claude Sonnet 4.6（via OpenCode）' }, { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）' }, { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）' }] },
       { adapter_id: 'opencode-cli-reviewer', family: 'opencode', role_kind: 'reviewer', label: 'OpenCode CLI Reviewer', label_zh: 'OpenCode CLI 审核器', default_model: 'anthropic/claude-sonnet-4-6', default_efforts: ['low', 'medium', 'high'], models: [{ id: 'anthropic/claude-sonnet-4-6', label: 'Anthropic Claude Sonnet 4.6 (via OpenCode)', label_zh: 'Anthropic Claude Sonnet 4.6（via OpenCode）' }, { id: 'openai/gpt-5', label: 'OpenAI GPT-5 (via OpenCode)', label_zh: 'OpenAI GPT-5（via OpenCode）' }, { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro (via OpenCode)', label_zh: 'Google Gemini 2.5 Pro（via OpenCode）' }] },
       { adapter_id: 'host-self', family: 'host', role_kind: 'both', label: 'Active Host Default', label_zh: '跟随当前宿主默认', default_model: null, default_efforts: ['low', 'medium', 'high'], models: [] },
     ];
@@ -1465,12 +1480,16 @@ const WEB_UI_JS = `
   function hostInternalReviewerAdapter(hostId) {
     if (hostId === 'claude') return 'claude-cli-reviewer';
     if (hostId === 'agy') return 'agy-reviewer';
+    if (hostId === 'opencode') return 'opencode-cli-reviewer';
+    if (hostId === 'grokbuild') return 'grok-cli-reviewer';
     return 'codex-cli-reviewer';
   }
 
   function normalizeRoleSeatMatrix(raw) {
     const r = raw || {};
-    const host = (r.primary_host === 'claude' || r.primary_host === 'agy') ? r.primary_host : 'codex';
+    const host = (r.primary_host === 'claude' || r.primary_host === 'agy' || r.primary_host === 'opencode' || r.primary_host === 'grokbuild')
+      ? r.primary_host
+      : 'codex';
     const srcCfg = activeSettingsPayload() || state.settings || state.machineSettings;
     const presetSeats = (srcCfg && srcCfg.host_presets && srcCfg.host_presets[host] && srcCfg.host_presets[host].role_seats && srcCfg.host_presets[host].role_seats.seats) || {};
     const srcSeats = (r.seats && typeof r.seats === 'object') ? r.seats : {};
@@ -3465,7 +3484,7 @@ const WEB_UI_JS = `
     const enabledExtCount = enabledExtList.length;
     const addD = state.addSeatDraft;
     const presets = st.host_presets || {};
-    const hostOrder = ['codex', 'claude', 'agy'];
+    const hostOrder = ['codex', 'claude', 'agy', 'opencode', 'grokbuild'];
     const workerAdapters = getAdapterCatalog().filter(a => a.role_kind === 'worker').map(a => a.adapter_id);
     const reviewerAdapters = getAdapterCatalog().filter(a => a.role_kind === 'reviewer' || a.role_kind === 'both').map(a => a.adapter_id);
     const roleDefs = [
@@ -3930,6 +3949,7 @@ const WEB_UI_JS = `
     if (id.startsWith('codex')) return 'codex';
     if (id.startsWith('agy')) return 'agy';
     if (id.startsWith('claude')) return 'claude';
+    if (id.startsWith('opencode')) return 'opencode';
     if (id.startsWith('grok')) return 'grok';
     return id || 'other';
   }
@@ -3938,7 +3958,8 @@ const WEB_UI_JS = `
     if (family === 'codex') return 'Codex CLI';
     if (family === 'agy') return 'Antigravity (AGY) CLI';
     if (family === 'claude') return 'Claude Code CLI';
-    if (family === 'grok') return 'Grok CLI';
+    if (family === 'opencode') return 'OpenCode CLI';
+    if (family === 'grok') return 'Grok Build (Grok) CLI';
     const meta = findAdapterMeta(fallbackId);
     return meta ? (isZh() ? meta.label_zh : meta.label) : fallbackId;
   }
@@ -3949,7 +3970,7 @@ const WEB_UI_JS = `
     const probingAll = state.adapterProbeBusy && state.adapterProbeTarget === '__all__';
 
     // Group Worker + Reviewer adapter reports by CLI tool family so each installed CLI renders as ONE clean card!
-    const familyOrder = ['agy', 'codex', 'claude', 'grok'];
+    const familyOrder = ['agy', 'codex', 'claude', 'opencode', 'grok'];
     const familyMap = new Map();
     for (const cap of capReports) {
       const probe = cap.probe || cap;
@@ -5230,7 +5251,7 @@ const WEB_UI_JS = `
     try { code = decodeURIComponent(hashMatch[1]).trim(); } catch (_) { return false; }
     if (!code) return false;
     try { window.history.replaceState(null, '', window.location.pathname + (window.location.search || '')); } catch (_) {}
-    pairWithCode(code);
+    pairWithCode(code, { fromHash: true });
     return true;
   }
 

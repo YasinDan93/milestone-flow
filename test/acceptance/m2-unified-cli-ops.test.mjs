@@ -23,7 +23,7 @@ import {
   ensureAutonomousDeliverySchema,
 } from '../../src/application/autonomous-runner-plan.ts';
 import { setWorkspaceHostGrant } from '../../src/host/shared/workspace-runtime.ts';
-import { detectInstalledHost, resolveTrustedHostExecutablePath } from '../../src/cli/host-detect.ts';
+import { detectInstalledHost, knownHostExecutableCandidates, resolveTrustedHostExecutablePath } from '../../src/cli/host-detect.ts';
 import { runMilestoneFlowCli } from '../../src/cli/main.ts';
 import { createMilestoneFlowStdioMcpServer } from '../../src/mcp/stdio-server.ts';
 import { createStandaloneConsoleServer } from '../../src/server/standalone-console.ts';
@@ -83,7 +83,7 @@ test('CLI-01: version/--version exact format, usage errors exit 2, and hook subc
     assert.equal(v1.stderr, '');
     assert.equal(v1.stdout, v2.stdout);
     const lines = v1.stdout.trim().split('\n');
-    assert.equal(lines[0], 'milestone-flow 0.6.0');
+    assert.equal(lines[0], 'milestone-flow 0.7.0');
     assert.ok(lines[1].startsWith('claude-code mf-claude-code-matrix-2026-12-10-v2: 2.1.340'));
     assert.ok(lines[2].startsWith('codex mf-codex-cli-matrix-2026-12-10-v2: 0.174.0-alpha.17'));
     assert.ok(lines[3].startsWith('agy mf-agy-matrix-2026-12-10-v2: 1.4.10, 2.39.0'));
@@ -1715,7 +1715,92 @@ test('CLI-11: OpenCode 2.x (2.6.7) v2 plugin API, opencodeV2 MCP config, opencod
     });
     assert.equal(stringExportDoc.exitCode, 1, stringExportDoc.stdout);
     assert.equal(JSON.parse(stringExportDoc.stdout).entries[0].registered, false);
+
+    // v0.7.0 Codex R5 P3-01: doctor rejects nested template literal interpolation hiding `export default {`
+    writeFileSync(
+      ocV2Body.hostConfigPath,
+      v2Src.replace(
+        'export default {',
+        'const label = `message: ${`export default {`}`;\nconst notExportedPlugin = {',
+      ),
+    );
+    const nestedTplDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(nestedTplDoc.exitCode, 1, nestedTplDoc.stdout);
+    assert.equal(JSON.parse(nestedTplDoc.stdout).entries[0].registered, false);
     writeFileSync(ocV2Body.hostConfigPath, v2Src);
+
+    // v0.7.0 Claude R5 P3-1: doctor rejects v1 plugin when `"tool.execute.after":` hook key is renamed even though body has `event: "tool.execute.after"`
+    const v1Reinstall = runMilestoneFlowCli({
+      argv: [
+        'install',
+        '--host',
+        'opencode',
+        '--workspace',
+        sb.workspace,
+        '--principal',
+        'owner:local',
+        '--host-version',
+        '1.19.5',
+        '--bin',
+        liveBin,
+        '--apply',
+      ],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(v1Reinstall.exitCode, 0, v1Reinstall.stderr);
+    const v1Src = readFileSync(ocV2Body.hostConfigPath, 'utf8');
+    writeFileSync(ocV2Body.hostConfigPath, v1Src.replace('"tool.execute.after":', '"tool.execute.renamed":'));
+    const renamedKeyDoc = runMilestoneFlowCli({
+      argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(renamedKeyDoc.exitCode, 1, renamedKeyDoc.stdout);
+    assert.equal(JSON.parse(renamedKeyDoc.stdout).entries[0].registered, false);
+
+    // v0.7.0 R2 Claude P3-3: `case "tool.execute.after":` and ternary `cond ? "tool.execute.after" : null`
+    // inside the exported plugin body must NOT be treated as object literal property keys in v1 structure checks!
+    for (const decoySnippet of [
+      '  switch (0) { case "tool.execute.after": break; }\n',
+      '  const decoyTernary = Boolean(1) ? "tool.execute.after" : null;\n',
+    ]) {
+      writeFileSync(
+        ocV2Body.hostConfigPath,
+        v1Src.replace('"tool.execute.after":', '"tool.execute.renamed":').replace('return {', `${decoySnippet}  return {`),
+      );
+      const decoyDoc = runMilestoneFlowCli({
+        argv: ['doctor', '--host', 'opencode', '--workspace', sb.workspace],
+        env: sb.env,
+        forbiddenRoots: [sb.forbiddenRoot],
+      });
+      assert.equal(decoyDoc.exitCode, 1, `${decoySnippet}: ${decoyDoc.stdout}`);
+      assert.equal(JSON.parse(decoyDoc.stdout).entries[0].registered, false, decoySnippet);
+    }
+    // Restore v2 installation for subsequent live import test
+    const restoreV2 = runMilestoneFlowCli({
+      argv: [
+        'install',
+        '--host',
+        'opencode',
+        '--workspace',
+        sb.workspace,
+        '--principal',
+        'owner:local',
+        '--host-version',
+        '2.6.7',
+        '--bin',
+        liveBin,
+        '--apply',
+      ],
+      env: sb.env,
+      forbiddenRoots: [sb.forbiddenRoot],
+    });
+    assert.equal(restoreV2.exitCode, 0, restoreV2.stderr);
 
     // 3. Live dynamic import() & execution of v2 plugin { id, setup(ctx) } against real CLI hook!
     if (process.platform !== 'win32') {
@@ -2726,6 +2811,23 @@ test('CLI-14: host-detect sanitizes probe PATH/env against workspace & forbidden
       assert.equal(body.notes.includes('run_opencode_mcp_add_in_workspace'), false, argv.join(' '));
     }
     assert.equal(existsSync(wsHostPwn), false, 'untrusted workspace opencode must never execute');
+
+    // 6. v0.7.0 R2 (Claude P3-2 / Codex P3-01): host-detect known locations strictly follow target-platform path separators
+    const winDetectEnv = {
+      USERPROFILE: 'C:\\Users\\Tester',
+      LOCALAPPDATA: 'C:\\Users\\Tester\\AppData\\Local',
+      APPDATA: 'C:\\Users\\Tester\\AppData\\Roaming',
+      ProgramFiles: 'C:\\Program Files',
+    };
+    for (const h of ['opencode', 'claude-code', 'codex', 'grokbuild', 'agy']) {
+      const winCands = knownHostExecutableCandidates(h, winDetectEnv, 'win32');
+      assert.ok(winCands.length > 0, `expected win32 candidates for ${h}`);
+      assert.ok(winCands.every((c) => !c.path.includes('/')), `${h} win32 candidates had forward slash: ${JSON.stringify(winCands)}`);
+      const linuxCands = knownHostExecutableCandidates(h, { HOME: '/home/tester' }, 'linux');
+      assert.ok(linuxCands.every((c) => !c.path.includes('\\')), `${h} linux candidates had backslash: ${JSON.stringify(linuxCands)}`);
+      const darwinCands = knownHostExecutableCandidates(h, { HOME: '/Users/tester' }, 'darwin');
+      assert.ok(darwinCands.every((c) => !c.path.includes('\\')), `${h} darwin candidates had backslash: ${JSON.stringify(darwinCands)}`);
+    }
   } finally {
     sb.cleanup();
   }

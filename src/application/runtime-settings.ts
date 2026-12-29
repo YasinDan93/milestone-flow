@@ -242,6 +242,16 @@ export const ADAPTER_MODEL_CATALOG: readonly AdapterCatalogEntry[] = [
     models: AGY_GEMINI_MODELS,
   },
   {
+    adapter_id: 'grok-cli',
+    family: 'grok',
+    role_kind: 'worker',
+    label: 'Grok Build (Grok) CLI',
+    label_zh: 'Grok Build (Grok) CLI',
+    default_model: 'grok-4.7',
+    default_efforts: GROK_EFFORTS,
+    models: GROK_MODELS,
+  },
+  {
     adapter_id: 'grok-cli-reviewer',
     family: 'grok',
     role_kind: 'reviewer',
@@ -250,6 +260,16 @@ export const ADAPTER_MODEL_CATALOG: readonly AdapterCatalogEntry[] = [
     default_model: 'grok-4.7',
     default_efforts: GROK_EFFORTS,
     models: GROK_MODELS,
+  },
+  {
+    adapter_id: 'opencode-cli',
+    family: 'opencode',
+    role_kind: 'worker',
+    label: 'OpenCode CLI',
+    label_zh: 'OpenCode CLI',
+    default_model: 'anthropic/claude-sonnet-4-6',
+    default_efforts: OPENCODE_EFFORTS,
+    models: OPENCODE_MODELS,
   },
   {
     adapter_id: 'opencode-cli-reviewer',
@@ -425,16 +445,130 @@ export const HOST_SEAT_PRESETS: Record<PrimaryHostId, HostSeatPreset> = {
     },
     external_reviewer_pool: [],
   },
+  opencode: {
+    host_id: 'opencode',
+    label: 'OpenCode (CLI / App)',
+    label_zh: 'OpenCode（CLI / App）',
+    description: 'OpenCode handles coordination, coding, repair, and tool-less isolated internal review via provider/model routing; external review defaults to off and can be added below.',
+    description_zh: '由 OpenCode 承担主持、实现、修复与无工具只读内审（按 provider/model 自动联动模型列表）；默认无外审，可在下方按需新建跨家族外审席位。',
+    role_seats: {
+      primary_host: 'opencode',
+      seats: {
+        coordinator: { label: 'OpenCode 主持席位', adapter_id: 'opencode-cli', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'high', enabled: true },
+        implementation: { label: 'OpenCode 实现席位', adapter_id: 'opencode-cli', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'medium', enabled: true },
+        repair: { label: 'OpenCode 常规修复席位', adapter_id: 'opencode-cli', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'medium', enabled: true },
+        complex_repair: { label: 'OpenCode 复杂修复席位', adapter_id: 'opencode-cli', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'high', enabled: true },
+        internal_review: { label: 'OpenCode 只读独立内审', adapter_id: 'opencode-cli-reviewer', model_id: 'anthropic/claude-sonnet-4-6', reasoning_effort: 'medium', enabled: true },
+      },
+    },
+    external_reviewer_pool: [],
+  },
+  grokbuild: {
+    host_id: 'grokbuild',
+    label: 'Grok Build (Grok CLI)',
+    label_zh: 'Grok Build（Grok CLI）',
+    description: 'Grok Build handles coordination, coding, repair, and sandboxed read-only internal review; external review defaults to off and can be added below.',
+    description_zh: '由 Grok Build（Grok CLI）承担主持、实现、修复与沙箱只读内审；默认无外审，可在下方按需新建跨家族外审席位。',
+    role_seats: {
+      primary_host: 'grokbuild',
+      seats: {
+        coordinator: { label: 'Grok Build 主持席位', adapter_id: 'grok-cli', model_id: 'grok-4.7', reasoning_effort: 'high', enabled: true },
+        implementation: { label: 'Grok Build 实现席位', adapter_id: 'grok-cli', model_id: 'grok-4.7', reasoning_effort: 'medium', enabled: true },
+        repair: { label: 'Grok Build 常规修复席位', adapter_id: 'grok-cli', model_id: 'grok-4.7', reasoning_effort: 'medium', enabled: true },
+        complex_repair: { label: 'Grok Build 复杂修复席位', adapter_id: 'grok-cli', model_id: 'grok-4.7', reasoning_effort: 'xhigh', enabled: true },
+        internal_review: { label: 'Grok Build 只读独立内审', adapter_id: 'grok-cli-reviewer', model_id: 'grok-4.7', reasoning_effort: 'medium', enabled: true },
+      },
+    },
+    external_reviewer_pool: [],
+  },
 };
 
-const VALID_PRIMARY_HOSTS = new Set<PrimaryHostId>(['codex', 'claude', 'agy']);
+const VALID_PRIMARY_HOSTS = new Set<PrimaryHostId>(['codex', 'claude', 'agy', 'opencode', 'grokbuild']);
 const ROLE_SEAT_KEYS = ['coordinator', 'implementation', 'repair', 'complex_repair', 'internal_review'] as const;
 
 export const PRIMARY_HOST_INTERNAL_REVIEW_ADAPTER: Record<PrimaryHostId, string> = {
   codex: 'codex-cli-reviewer',
   claude: 'claude-cli-reviewer',
   agy: 'agy-reviewer',
+  opencode: 'opencode-cli-reviewer',
+  grokbuild: 'grok-cli-reviewer',
 };
+
+const KNOWN_WORKER_ADAPTER_IDS = new Set([
+  'codex-cli',
+  'codex',
+  'claude-cli',
+  'agy-cli',
+  'agy',
+  'opencode-cli',
+  'grok-cli',
+  'grokbuild-cli',
+]);
+
+const KNOWN_REVIEWER_ADAPTER_IDS = new Set([
+  'codex-cli-reviewer',
+  'claude-cli-reviewer',
+  'agy-reviewer',
+  'agy-cli-reviewer',
+  'opencode-cli-reviewer',
+  'grok-cli-reviewer',
+  'grokbuild-cli-reviewer',
+  'host-self',
+]);
+
+function assertSeatAdapterMatchesRole(adapterId: string, expectedKind: 'worker' | 'reviewer', fieldLabel: string): void {
+  const lower = adapterId.trim().toLowerCase();
+  if (expectedKind === 'worker') {
+    if (KNOWN_REVIEWER_ADAPTER_IDS.has(lower) || lower.endsWith('-reviewer')) {
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        `${fieldLabel}.adapter_id "${adapterId}" is a reviewer adapter and cannot be assigned to a worker role.`,
+      );
+    }
+  } else {
+    if (KNOWN_WORKER_ADAPTER_IDS.has(lower)) {
+      throw new ProtocolError(
+        'INVALID_ARGUMENT',
+        `${fieldLabel}.adapter_id "${adapterId}" is a worker adapter and cannot be assigned to a review role.`,
+      );
+    }
+  }
+}
+
+function validateRoleSeatEntry(
+  raw: unknown,
+  defaultAdapterId: string,
+  expectedKind: 'worker' | 'reviewer',
+  fieldLabel: string,
+): RoleSeatProjection {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ProtocolError('INVALID_ARGUMENT', `${fieldLabel} must be an object.`);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.label !== 'string' || !rec.label.trim() || rec.label.trim().length > 120) {
+    throw new ProtocolError('INVALID_ARGUMENT', `${fieldLabel}.label must be a non-empty string (<= 120 chars).`);
+  }
+  if (rec.enabled !== undefined && typeof rec.enabled !== 'boolean') {
+    throw new ProtocolError('INVALID_ARGUMENT', `${fieldLabel}.enabled must be a boolean when provided.`);
+  }
+  const adapterId =
+    rec.adapter_id === null || rec.adapter_id === undefined || rec.adapter_id === ''
+      ? defaultAdapterId
+      : typeof rec.adapter_id === 'string' && ADAPTER_SLUG_RE.test(rec.adapter_id.trim())
+        ? rec.adapter_id.trim()
+        : null;
+  if (!adapterId) {
+    throw new ProtocolError('INVALID_ARGUMENT', `${fieldLabel}.adapter_id must be a valid adapter identifier.`);
+  }
+  assertSeatAdapterMatchesRole(adapterId, expectedKind, fieldLabel);
+  return {
+    label: rec.label.trim(),
+    adapter_id: adapterId,
+    model_id: sanitizeOptionalModelId(rec.model_id),
+    reasoning_effort: sanitizeReasoningEffort(rec.reasoning_effort),
+    enabled: true,
+  };
+}
 
 export function validateRoleSeatMatrix(raw: unknown): RoleSeatMatrixProjection {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -442,7 +576,7 @@ export function validateRoleSeatMatrix(raw: unknown): RoleSeatMatrixProjection {
   }
   const rec = raw as Record<string, unknown>;
   if (typeof rec.primary_host !== 'string' || !VALID_PRIMARY_HOSTS.has(rec.primary_host as PrimaryHostId)) {
-    throw new ProtocolError('INVALID_ARGUMENT', 'role_seats.primary_host must be "codex", "claude", or "agy".');
+    throw new ProtocolError('INVALID_ARGUMENT', 'role_seats.primary_host must be "codex", "claude", "agy", "opencode", or "grokbuild".');
   }
   const primaryHost = rec.primary_host as PrimaryHostId;
   if (!rec.seats || typeof rec.seats !== 'object' || Array.isArray(rec.seats)) {
@@ -454,15 +588,9 @@ export function validateRoleSeatMatrix(raw: unknown): RoleSeatMatrixProjection {
   const validatedSeats = {} as RoleSeatMatrixProjection['seats'];
   for (const key of ROLE_SEAT_KEYS) {
     const entry = rawSeats[key] ?? presetSeats[key];
-    const v = validateInternalReviewSeat(entry);
-    const effectiveAdapterId = v.adapter_id ?? (key === 'internal_review' ? hostInternalAdapter : presetSeats[key].adapter_id);
-    validatedSeats[key] = {
-      label: v.label,
-      adapter_id: effectiveAdapterId,
-      model_id: v.model_id,
-      reasoning_effort: v.reasoning_effort ?? null,
-      enabled: true,
-    } as RoleSeatProjection;
+    const defaultAdapterId = key === 'internal_review' ? hostInternalAdapter : presetSeats[key].adapter_id;
+    const expectedKind = key === 'internal_review' ? 'reviewer' : 'worker';
+    validatedSeats[key] = validateRoleSeatEntry(entry, defaultAdapterId, expectedKind, `role_seats.seats.${key}`);
   }
   return {
     primary_host: primaryHost,
@@ -586,34 +714,11 @@ function sanitizeReasoningEffort(raw: unknown): ReasoningEffort | null {
   return raw;
 }
 
-export function validateInternalReviewSeat(raw: unknown): InternalReviewSeatProjection {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new ProtocolError('INVALID_ARGUMENT', 'internal_review_seat must be an object.');
-  }
-  const rec = raw as Record<string, unknown>;
-  if (typeof rec.label !== 'string' || !rec.label.trim() || rec.label.trim().length > 120) {
-    throw new ProtocolError('INVALID_ARGUMENT', 'internal_review_seat.label must be a non-empty string (<= 120 chars).');
-  }
-  if (rec.enabled !== undefined && typeof rec.enabled !== 'boolean') {
-    throw new ProtocolError('INVALID_ARGUMENT', 'internal_review_seat.enabled must be a boolean when provided.');
-  }
-  const adapterId =
-    rec.adapter_id === null || rec.adapter_id === undefined || rec.adapter_id === ''
-      ? 'codex-cli-reviewer'
-      : typeof rec.adapter_id === 'string' && ADAPTER_SLUG_RE.test(rec.adapter_id.trim())
-        ? rec.adapter_id.trim()
-        : null;
-  if (!adapterId) {
-    throw new ProtocolError('INVALID_ARGUMENT', 'internal_review_seat.adapter_id must be a valid adapter identifier.');
-  }
-  // Core 5 seats (including internal review) are always enabled; legacy persisted `enabled: false` is normalized to true.
-  return {
-    label: rec.label.trim(),
-    adapter_id: adapterId,
-    model_id: sanitizeOptionalModelId(rec.model_id),
-    reasoning_effort: sanitizeReasoningEffort(rec.reasoning_effort),
-    enabled: true,
-  };
+export function validateInternalReviewSeat(
+  raw: unknown,
+  defaultAdapterId = 'codex-cli-reviewer',
+): InternalReviewSeatProjection {
+  return validateRoleSeatEntry(raw, defaultAdapterId, 'reviewer', 'internal_review_seat');
 }
 
 export function validateExternalReviewerPool(raw: unknown): ExternalReviewerSeatProjection[] {
@@ -635,6 +740,7 @@ export function validateExternalReviewerPool(raw: unknown): ExternalReviewerSeat
       throw new ProtocolError('INVALID_ARGUMENT', `external_reviewer_pool[${i}].adapter_id is invalid.`);
     }
     const adapterId = rec.adapter_id.trim();
+    assertSeatAdapterMatchesRole(adapterId, 'reviewer', `external_reviewer_pool[${i}]`);
     const rawSeatId = typeof rec.seat_id === 'string' && rec.seat_id.trim() ? rec.seat_id.trim() : adapterId;
     if (!ADAPTER_SLUG_RE.test(rawSeatId)) {
       throw new ProtocolError('INVALID_ARGUMENT', `external_reviewer_pool[${i}].seat_id is invalid.`);
@@ -1187,7 +1293,10 @@ export function updateMachineReviewSeats(
     out.internal_review_seat = prefs.internal_review_seat;
   }
   if (input.internal_review_seat !== undefined) {
-    const validated = validateInternalReviewSeat(input.internal_review_seat);
+    const defaultInternalAdapter = prefs.role_seats
+      ? PRIMARY_HOST_INTERNAL_REVIEW_ADAPTER[prefs.role_seats.primary_host]
+      : 'codex-cli-reviewer';
+    const validated = validateInternalReviewSeat(input.internal_review_seat, defaultInternalAdapter);
     prefs.internal_review_seat = validated;
     if (prefs.role_seats) {
       prefs.role_seats.seats.internal_review = {
@@ -1285,7 +1394,11 @@ function applyProjectReviewSeatOverrideToPrefs(
     out.internal_review_seat = structuredClone(validated.seats.internal_review);
   }
   if (input.internal_review_seat !== undefined) {
-    const validated = validateInternalReviewSeat(input.internal_review_seat);
+    const projectHost = prefs.project_role_seat_overrides?.[projectId]?.primary_host ?? prefs.role_seats?.primary_host;
+    const defaultInternalAdapter = projectHost
+      ? PRIMARY_HOST_INTERNAL_REVIEW_ADAPTER[projectHost]
+      : 'codex-cli-reviewer';
+    const validated = validateInternalReviewSeat(input.internal_review_seat, defaultInternalAdapter);
     prefs.project_internal_review_overrides = {
       ...(prefs.project_internal_review_overrides ?? {}),
       [projectId]: validated,

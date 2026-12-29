@@ -74,6 +74,8 @@ const SINGLE_FILES: readonly string[] = Object.freeze([
   "src/adapters/reviewers/cli-reviewer-dialects.ts",
   "src/adapters/reviewers/codex-reviewer-sandbox.ts",
   "src/adapters/shared/cli-qualification-core.ts",
+  "src/adapters/workers/cli-worker-adapter.ts",
+  "src/adapters/workers/cli-worker-dialects.ts",
   "src/application/acceptance.ts",
   "src/application/autonomous-runner-helpers.ts",
   "src/application/autonomous-runner-plan.ts",

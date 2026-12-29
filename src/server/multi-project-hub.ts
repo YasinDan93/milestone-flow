@@ -24,7 +24,7 @@ import {
   type AdapterCatalogEntry,
 } from '../application/runtime-settings.ts';
 
-export type PrimaryHostId = 'codex' | 'claude' | 'agy';
+export type PrimaryHostId = 'codex' | 'claude' | 'agy' | 'opencode' | 'grokbuild';
 
 export interface RoleSeatProjection {
   label: string;

@@ -53,7 +53,7 @@ export interface FrozenRoleSeatSpec {
 }
 
 export interface FrozenRoleSeatRouting {
-  primary_host: 'codex' | 'claude' | 'agy';
+  primary_host: 'codex' | 'claude' | 'agy' | 'opencode' | 'grokbuild';
   implementation?: FrozenRoleSeatSpec;
   repair?: FrozenRoleSeatSpec;
   complex_repair?: FrozenRoleSeatSpec;
@@ -133,18 +133,22 @@ export function selectExternalReviewSeatForCard(input: {
 export function canonicalizeExecutionAdapterId(raw: string): string {
   const clean = raw.trim();
   if (clean === 'agy-reviewer') return 'agy-cli-reviewer';
+  if (clean === 'grokbuild-cli') return 'grok-cli';
+  if (clean === 'grokbuild-cli-reviewer') return 'grok-cli-reviewer';
   return clean;
 }
 
 /** Resolve the host-matched internal reviewer adapter ID when Settings uses `host-self` or an alias. */
 export function resolveHostInternalReviewerAdapterId(
   adapterId: string,
-  primaryHost: 'codex' | 'claude' | 'agy',
+  primaryHost: 'codex' | 'claude' | 'agy' | 'opencode' | 'grokbuild',
 ): string {
   const clean = adapterId.trim();
   if (clean === 'host-self') {
     if (primaryHost === 'claude') return 'claude-cli-reviewer';
     if (primaryHost === 'agy') return 'agy-cli-reviewer';
+    if (primaryHost === 'opencode') return 'opencode-cli-reviewer';
+    if (primaryHost === 'grokbuild') return 'grok-cli-reviewer';
     return 'codex-cli-reviewer';
   }
   return canonicalizeExecutionAdapterId(clean);
@@ -855,8 +859,14 @@ function validateAndNormalizePlan(
       }
     }
     const primaryHost = rawRouting.primary_host;
-    if (primaryHost !== 'codex' && primaryHost !== 'claude' && primaryHost !== 'agy') {
-      throw new ProtocolError('INVALID_ARGUMENT', 'role_seat_routing.primary_host must be "codex", "claude", or "agy".');
+    if (
+      primaryHost !== 'codex' &&
+      primaryHost !== 'claude' &&
+      primaryHost !== 'agy' &&
+      primaryHost !== 'opencode' &&
+      primaryHost !== 'grokbuild'
+    ) {
+      throw new ProtocolError('INVALID_ARGUMENT', 'role_seat_routing.primary_host must be "codex", "claude", "agy", "opencode", or "grokbuild".');
     }
     const normalizeSeat = (rawSeat: unknown, roleName: string, isInternalReview: boolean): FrozenRoleSeatSpec | undefined => {
       if (rawSeat === undefined || rawSeat === null) return undefined;

@@ -886,14 +886,16 @@ export function isOwnedOpenCodePlugin(rawText: string, marker: string): boolean 
 }
 
 /** Produce two same-length masked views of JS source without regex:
- * - `noComments`: comments replaced with spaces (preserving `\n`), string literals intact
- * - `codeOnly`: comments AND string/template literal interiors replaced with spaces (preserving quotes & `\n`) */
+ * - `noComments`: comments replaced with spaces (preserving `\n`), string/template literals intact
+ * - `codeOnly`: comments AND string/template literal interiors replaced with spaces (preserving quotes, `${`, `}`, & `\n`),
+ *   tracking nested template literal interpolations (`${ ... }`) with an explicit brace-depth stack. */
 function maskJsCommentsAndStringsForStructureCheck(src: string): {
   readonly noComments: string;
   readonly codeOnly: string;
 } {
   const noComments: string[] = [];
   const codeOnly: string[] = [];
+  const templateBraceDepths: number[] = [];
   let i = 0;
   const n = src.length;
   const maskSpan = (slice: string): string => {
@@ -903,10 +905,41 @@ function maskJsCommentsAndStringsForStructureCheck(src: string): {
     }
     return masked;
   };
+  const scanTemplateChunk = (): void => {
+    while (i < n) {
+      const tc = src[i]!;
+      if (tc === "\\") {
+        const end = Math.min(n, i + 2);
+        const seg = src.slice(i, end);
+        noComments.push(seg);
+        codeOnly.push(maskSpan(seg));
+        i = end;
+        continue;
+      }
+      if (tc === "`") {
+        noComments.push("`");
+        codeOnly.push("`");
+        i += 1;
+        templateBraceDepths.pop();
+        return;
+      }
+      if (tc === "$" && i + 1 < n && src[i + 1] === "{") {
+        noComments.push("${");
+        codeOnly.push("${");
+        i += 2;
+        templateBraceDepths[templateBraceDepths.length - 1] = 1;
+        return;
+      }
+      noComments.push(tc);
+      codeOnly.push(tc === "\n" ? "\n" : " ");
+      i += 1;
+    }
+  };
+
   while (i < n) {
     const ch = src[i]!;
     const next = i + 1 < n ? src[i + 1] : "";
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === '"' || ch === "'") {
       const q = ch;
       let j = i + 1;
       while (j < n) {
@@ -928,6 +961,14 @@ function maskJsCommentsAndStringsForStructureCheck(src: string): {
         codeOnly.push(q + maskSpan(rawLit.slice(1)));
       }
       i = j;
+      continue;
+    }
+    if (ch === "`") {
+      noComments.push("`");
+      codeOnly.push("`");
+      i += 1;
+      templateBraceDepths.push(0);
+      scanTemplateChunk();
       continue;
     }
     if (ch === "/" && next === "/") {
@@ -953,6 +994,25 @@ function maskJsCommentsAndStringsForStructureCheck(src: string): {
       i = j;
       continue;
     }
+    if (ch === "{" && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1]! += 1;
+      noComments.push("{");
+      codeOnly.push("{");
+      i += 1;
+      continue;
+    }
+    if (ch === "}" && templateBraceDepths.length > 0) {
+      const topIdx = templateBraceDepths.length - 1;
+      const nextDepth = templateBraceDepths[topIdx]! - 1;
+      templateBraceDepths[topIdx] = nextDepth;
+      noComments.push("}");
+      codeOnly.push("}");
+      i += 1;
+      if (nextDepth <= 0) {
+        scanTemplateChunk();
+      }
+      continue;
+    }
     noComments.push(ch);
     codeOnly.push(ch);
     i += 1;
@@ -975,6 +1035,47 @@ function findCodePrefixedMatch(
     }
     if (codeOnly.slice(idx, idx + codePrefix.length) === codePrefix) {
       return idx;
+    }
+    cursor = idx + 1;
+  }
+  return -1;
+}
+
+/** Match an object literal string property key (e.g. `"tool.execute.after":`) strictly in JS code tokens,
+ * refusing occurrences inside comments, string values, `case "tool.execute.after":`, ternaries,
+ * or non-property-key positions like `event: "tool.execute.after"`. */
+function findCodeObjectKeyMatch(
+  noComments: string,
+  codeOnly: string,
+  quotedKey: string,
+  fromIndex: number,
+): number {
+  let cursor = fromIndex;
+  while (cursor < noComments.length) {
+    const idx = noComments.indexOf(quotedKey, cursor);
+    if (idx < 0) {
+      return -1;
+    }
+    const end = idx + quotedKey.length;
+    if (codeOnly[idx] === quotedKey[0] && codeOnly[end - 1] === quotedKey[quotedKey.length - 1]) {
+      let before = idx - 1;
+      while (
+        before >= 0 &&
+        (codeOnly[before] === " " || codeOnly[before] === "\t" || codeOnly[before] === "\r" || codeOnly[before] === "\n")
+      ) {
+        before -= 1;
+      }
+      const prevCodeChar = before >= 0 ? codeOnly[before] : "";
+      let after = end;
+      while (
+        after < codeOnly.length &&
+        (codeOnly[after] === " " || codeOnly[after] === "\t" || codeOnly[after] === "\r" || codeOnly[after] === "\n")
+      ) {
+        after += 1;
+      }
+      if ((prevCodeChar === "{" || prevCodeChar === ",") && after < codeOnly.length && codeOnly[after] === ":") {
+        return idx;
+      }
     }
     cursor = idx + 1;
   }
@@ -1027,14 +1128,13 @@ export function hasValidOpenCodePluginStructure(rawText: string, isV2: boolean):
   if (fnIdx < 0) {
     return false;
   }
-  const sysIdx = findCodePrefixedMatch(
+  const sysIdx = findCodeObjectKeyMatch(
     noComments,
     codeOnly,
     '"experimental.chat.system.transform"',
-    '"',
     fnIdx,
   );
-  const toolIdx = findCodePrefixedMatch(noComments, codeOnly, '"tool.execute.after"', '"', fnIdx);
+  const toolIdx = findCodeObjectKeyMatch(noComments, codeOnly, '"tool.execute.after"', fnIdx);
   return sysIdx > fnIdx && toolIdx > fnIdx;
 }
 

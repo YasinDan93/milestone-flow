@@ -1012,7 +1012,10 @@ export async function refreshDiscoveredCliCatalogs(
       try {
         const cached = existing.families[family];
         const ageMs = cached?.discovered_at ? Date.now() - Date.parse(cached.discovered_at) : Infinity;
-        const isLiveSubcmd = cached?.source === 'agy_models_cli' || cached?.source === 'grok_models_cli';
+        const isLiveSubcmd =
+          cached?.source === 'agy_models_cli' ||
+          cached?.source === 'grok_models_cli' ||
+          cached?.source === 'opencode_models_cli';
         const metadataEligible =
           !force &&
           Boolean(cached) &&
